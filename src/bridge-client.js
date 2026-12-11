@@ -147,6 +147,12 @@ export function setGroupPhoto(jid, filePath) {
   return bridgePost('/groups/photo', { jid, filePath }, 'Could not set the group photo')
 }
 
+// { jid, mimetype, extension, bytes, data (base64) }. Throws the bridge's
+// message when WhatsApp returns no photo or the contact's privacy hides it.
+export function contactPhoto(jid) {
+  return bridgeRequest('/contacts/photo', { method: 'POST', body: { jid }, timeoutMs: 60_000 })
+}
+
 export function editMessage(jid, messageId, text) {
   return bridgePost('/messages/edit', { jid, messageId, text }, 'Could not edit message')
 }

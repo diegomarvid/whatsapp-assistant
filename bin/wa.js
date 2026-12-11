@@ -8,7 +8,7 @@ import path from 'node:path'
 import qrcodeTerminal from 'qrcode-terminal'
 import QRCode from 'qrcode'
 import {
-  bridgePost, bridgeRequest, createGroup, downloadAudio, downloadDocument, downloadImage, downloadSticker, downloadVideo,
+  bridgePost, bridgeRequest, contactPhoto, createGroup, downloadAudio, downloadDocument, downloadImage, downloadSticker, downloadVideo,
   editMessage, markMessageRead, reactToMessage, readIdentities, request,
   requireFreshCoverage, resolveMessageSelector, revokeMessage,
   sendFile, sendMedia, sendMessage, setGroupMemberAddMode, setGroupPhoto, whatsappGroup, whatsappGroups,
@@ -22,6 +22,7 @@ import { AgentProfiles, PROVIDER_CATALOG_VERSION, PROVIDERS, ProviderDetections,
 import { validateProviderProfile } from '../src/agent-provider-runner.js'
 import { discoveryTerms, groupCandidates, loadGroupLists, printKnownGroup, saveGroupLists } from '../src/group-lists.js'
 import { MEMBER_ADD_MODES, isGroupParticipantJid, isGroupPhotoFile } from '../src/group-admin.js'
+import { defaultContactPhotoPath, isContactJid } from '../src/contact-photo.js'
 import { DEFAULT_HISTORY_POLICY, MAX_RETENTION_DAYS, historyPolicyForDays, historyPolicyPath, loadHistoryPolicy, saveHistoryPolicy } from '../src/history-policy.js'
 import { launchAgentLabel } from '../src/launch-agent.js'
 import { macContactsForQuery } from '../src/mac-contacts.js'
@@ -152,6 +153,7 @@ Comandos:
   wa files <alias or phone> [limit]
   wa file <alias or phone> <message-id>
   wa locations|contacts|polls|calls|links <alias or phone> [limit]
+  wa contacts photo <alias|phone|jid> [--out <archivo.jpg>]   # baja la foto de perfil e imprime el path
   wa poll <alias or phone> <message-id>
   wa group-events <group> [limit]
   wa message|delivery|receipts|reactions <alias or phone> <message-id>
@@ -253,6 +255,7 @@ Identidad y descubrimiento:
   wa recent [limit]                 — Ver chats directos con actividad reciente.
   wa groups list|find|inspect|add   — Descubrir y confirmar grupos sin adivinarlos.
   wa groups participants <jid>      — Ver participantes antes de mencionar a alguien.
+  wa contacts photo <contacto>      — Bajar su foto de perfil (si su privacidad la deja ver) e imprimir el path.
 
 Lectura y búsqueda:
   wa latest-incoming <contacto>     — Último mensaje recibido; usar para “qué me mandó X”.
@@ -387,7 +390,7 @@ Herramientas internas del agente (sólo con el permiso efímero de su corrida):
 Guías: docs/autonomous-conversations.md y docs/draft-review.md. automation forward fue retirado.`,
     agents: `Perfiles de proveedores de IA:\n  Claude: wa agents profile set seguimiento --provider claude --model opus --effort xhigh --prompt-file /ruta/absoluta/prompt.md\n  Código acotado: wa agents profile set nelcor --provider claude --model opus --effort medium --prompt-file /ruta/prompt.md --workspace /ruta/absoluta/repo\n  Codex:  wa agents profile set seguimiento-codex --provider codex --model gpt-5.6-luna --reasoning-effort max --prompt-file /ruta/absoluta/prompt.md\n  wa agents profile list\n  wa agents profile show seguimiento\n  wa agents doctor seguimiento       # binario, versión y flags reales; no consume tokens\n  wa agents validate seguimiento     # prueba mínima neutra; sí puede consumir el proveedor\n  wa agents validate seguimiento --with-prompt  # prueba explícita incluyendo el prompt real\n\nEstos comandos no crean reglas ni envían WhatsApps. El catálogo trae aliases útiles pero no bloquea modelos nuevos o IDs exactos: un perfil acepta el identificador que escribas. En Codex, “Luna Max” significa \`--model gpt-5.6-luna --reasoning-effort max\`. \`doctor\` detecta cambios del binario y \`validate\` prueba el proveedor, autenticación, modelo y flags elegidos. Claude usa \`--effort\`; Codex usa \`--reasoning-effort\`, que se traduce a su configuración \`model_reasoning_effort\`. \`--workspace\` agrega edición y Bash únicamente dentro de ese directorio local; sin él el agente queda WhatsApp-only. Los prompts se guardan como archivo privado referenciado por ruta, con huella y permisos seguros. Para una automatización, el prompt no devuelve una acción estructurada: usa el CLI \`wa\` directamente dentro del scope autorizado.`,
     data: `Disponibilidad de datos (leer antes de sacar conclusiones):\n\nVentana y sincronización:\n  - El default local es 7 días; ver o cambiar la ventana con wa history-policy show|set <days|all>.\n  - Más de 7 días pide full-history a WhatsApp con perfil desktop. El proveedor decide cuánto entrega y puede limitarlo o fallar; no es un archivo garantizado.\n  - wa backfill le pide al teléfono, sin QR, los mensajes anteriores de cada chat hasta cubrir la ventana y el reenvío de mensajes que llegaron sin poder descifrarse. Necesita el teléfono prendido; el teléfono decide qué devuelve.\n  - Usar wa coverage <contacto> antes de decir que “último” está actualizado.\n\nSe puede consultar de antes de instalar, sólo si WhatsApp lo incluyó en el sync y permanece dentro de la ventana configurada:\n  - texto, hora, remitente, citas, tipo de mensaje y adjuntos disponibles;\n  - el contenido actual de mensajes editados o efímeros que haya llegado en el sync;\n  - reacciones o receipts únicamente si llegaron dentro de ese mensaje sincronizado.\n\nNo se puede reconstruir retroactivamente:\n  - historial que WhatsApp no devolvió, ni el texto original de una edición;\n  - quién leyó, entregó o reaccionó antes de que el bridge recibiera ese dato;\n  - votos de encuestas anteriores si no se observó su clave y su actualización;\n  - cambios de grupo, llamadas perdidas, borrados y la secuencia histórica de eventos previos.\n\nDesde que el bridge está conectado y sano:\n  - entran mensajes nuevos, cambios de edición/borrado y adjuntos de la ventana;\n  - se guardan receipts, delivery, reacciones, votos de encuestas, llamadas y eventos de grupo que WhatsApp entregue;\n  - cada mensaje nuevo incluye preview factual de link, cita, menciones, forwarding y metadatos de media cuando WhatsApp los trae;\n  - estas señales siguen siendo reportes de WhatsApp, no prueba de intención humana.\n\nLímites que nunca se infieren:\n  - sin read receipt no significa “no lo vio” ni “me está ignorando”;\n  - receipts individuales de grupo aplican a mensajes propios;\n  - mensajes view-once no se exponen ni descargan;\n  - canales/newsletters, comunidades y estados no se espejan: sólo chats directos y grupos.\n\nComandos útiles: wa history-policy show, wa coverage <contacto>, wa history <contacto> 20 --ids, wa message <contacto> <id>.`,
-    media: `Adjuntos:\n  wa audios contacto / wa audio contacto <message-id>\n  wa images contacto / wa image contacto <message-id>\n  wa videos contacto / wa video contacto <message-id>\n  wa stickers contacto / wa sticker contacto <message-id>\n  wa files contacto / wa file contacto <message-id>\n  wa send-image contacto /ruta/foto.jpg [caption]\n  wa send-video contacto /ruta/video.mp4 [caption]\n  wa send-audio contacto /ruta/audio.ogg [--voice]\n\nEl CLI descarga sólo el adjunto seleccionado y devuelve un path absoluto para que la IA lo abra con sus propias capacidades. La transcripción es opcional y local; nunca descarga un modelo sin aprobación explícita.`,
+    media: `Adjuntos:\n  wa audios contacto / wa audio contacto <message-id>\n  wa images contacto / wa image contacto <message-id>\n  wa videos contacto / wa video contacto <message-id>\n  wa stickers contacto / wa sticker contacto <message-id>\n  wa files contacto / wa file contacto <message-id>\n  wa contacts photo contacto [--out /ruta/foto.jpg]   # foto de perfil actual\n  wa send-image contacto /ruta/foto.jpg [caption]\n  wa send-video contacto /ruta/video.mp4 [caption]\n  wa send-audio contacto /ruta/audio.ogg [--voice]\n\nEl CLI descarga sólo el adjunto seleccionado y devuelve un path absoluto para que la IA lo abra con sus propias capacidades. La transcripción es opcional y local; nunca descarga un modelo sin aprobación explícita.`,
     daemon: `Servicio local:\n  wa daemon status\n  wa daemon restart\n  wa doctor\n\nEn macOS, setup instala un LaunchAgent. En Linux con systemd, instala un servicio de usuario. En ambos casos, mantenerlo activo permite recibir eventos nuevos. Un restart normal conserva auth y no necesita QR. Después de reiniciar, verificar healthy: true en wa status (connection: open sola no prueba que entren mensajes; linkHealth.reasons dice qué falta).\n\nEn un VPS Linux, habilitá linger una vez para que sobreviva al logout y reboot:\n  sudo loginctl enable-linger "$USER"\n\nNo ejecutar wa con sudo: el daemon debe correr con el mismo usuario que escaneó el QR.`,
     privacy: `Privacidad y límites:\n  - API sólo en 127.0.0.1.\n  - Retención default: 7 días; una ventana mayor requiere una elección explícita con wa history-policy.\n  - auth, SQLite, token y aliases no entran a Git ni Homebrew.\n  - No resetear auth ni pedir QR por un mensaje aparentemente viejo: usar doctor, status y coverage primero.`,
   }
@@ -1660,6 +1663,26 @@ async function main() {
       last = line
       if (!status.running) return console.log(JSON.stringify(status, null, 2))
     }
+  }
+  if (command === 'contacts' && args[0] === 'photo') {
+    args.shift()
+    const usageLine = 'Use: wa contacts photo <alias|teléfono|jid> [--out <archivo.jpg>]'
+    let out = null
+    const outIndex = args.indexOf('--out')
+    if (outIndex !== -1) {
+      out = args[outIndex + 1]
+      if (!out || out.startsWith('--')) throw new Error(usageLine)
+      args.splice(outIndex, 2)
+    }
+    const target = args.shift()
+    if (!target || args.length) throw new Error(usageLine)
+    const contact = await resolve(target)
+    if (!isContactJid(contact.jid)) throw new Error(`“${target}” is not a person (${contact.jid}); only a direct contact has a profile photo here.`)
+    const photo = await contactPhoto(contact.jid)
+    const file = out ? path.resolve(out) : defaultContactPhotoPath(contact, photo.extension)
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    await fs.writeFile(file, Buffer.from(photo.data, 'base64'), { mode: 0o600 })
+    return console.log(file)
   }
   if (command === 'latest' || command === 'latest-incoming' || command === 'coverage' || command === 'transcribe' || command === 'audios' || command === 'audio' || command === 'images' || command === 'image' || command === 'videos' || command === 'video' || command === 'stickers' || command === 'sticker' || command === 'files' || command === 'file' || command === 'locations' || command === 'contacts' || command === 'polls' || command === 'poll' || command === 'calls' || command === 'links' || command === 'group-events' || command === 'message' || command === 'delivery' || command === 'receipts' || command === 'unread-by' || command === 'reactions' || command === 'react') {
     const target = args.shift()

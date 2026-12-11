@@ -27,6 +27,7 @@ import { bridgeBaseUrl, bridgePort } from './bridge-endpoint.js'
 import { chatNameFromMessage, repairedChatNames } from './chat-identity.js'
 import { IdempotentSender, validOutboundRequestId } from './outbound-idempotency.js'
 import { GROUP_PHOTO_MAX_BYTES, createdGroupSummary, creationParticipants, markAmbiguousCreateFailure, validateGroupCreate, validateGroupPhoto, validateMemberAddMode } from './group-admin.js'
+import { contactPhotoUnavailableMessage, fetchContactPhoto, validateContactPhoto } from './contact-photo.js'
 import { quotedReplyEnvelope } from './quoted-reply.js'
 import { searchAllMatches } from './search-scope.js'
 import { coverageForChat } from './chat-coverage.js'
@@ -1512,8 +1513,9 @@ async function main() {
     const isGroupCreate = request.method === 'POST' && url.pathname === '/groups/create'
     const isGroupPhoto = request.method === 'POST' && url.pathname === '/groups/photo'
     const isGroupMemberAddMode = request.method === 'POST' && url.pathname === '/groups/member-add-mode'
+    const isContactPhoto = request.method === 'POST' && url.pathname === '/contacts/photo'
     const isBackfillWrite = ['POST', 'DELETE'].includes(request.method) && url.pathname === '/history/backfill'
-    if (request.method !== 'GET' && !isAudioDownload && !isImageDownload && !isDocumentDownload && !isVideoDownload && !isStickerDownload && !isMessageReaction && !isMessageSend && !isMessageEdit && !isMessageRevoke && !isMessageRead && !isDocumentSend && !isMediaSend && !isGroupCreate && !isGroupPhoto && !isGroupMemberAddMode && !isAutomationWrite && !isBackfillWrite) return json(response, 405, { error: 'method_not_allowed' })
+    if (request.method !== 'GET' && !isAudioDownload && !isImageDownload && !isDocumentDownload && !isVideoDownload && !isStickerDownload && !isMessageReaction && !isMessageSend && !isMessageEdit && !isMessageRevoke && !isMessageRead && !isDocumentSend && !isMediaSend && !isGroupCreate && !isGroupPhoto && !isGroupMemberAddMode && !isContactPhoto && !isAutomationWrite && !isBackfillWrite) return json(response, 405, { error: 'method_not_allowed' })
     if (url.pathname === '/health') {
       // Canary for WhatsApp payload drift: a rising unknown-type share means
       // the provider changed message shapes without breaking any Baileys API.
@@ -1671,6 +1673,18 @@ async function main() {
         await socket.updateProfilePicture(valid.jid, image)
         json(response, 200, { updated: true, jid: valid.jid })
       }).catch((error) => json(response, 422, { error: 'group_photo_failed', message: error.message }))
+      return
+    }
+    if (isContactPhoto) {
+      // Fetched on demand and returned to the owner's CLI; never stored in the mirror.
+      requestBody(request).then(async (body) => {
+        const valid = validateContactPhoto(body)
+        if (valid.error) return json(response, 400, { error: valid.error })
+        if (connection !== 'open' || !socket?.profilePictureUrl) return json(response, 503, { error: 'whatsapp_not_connected' })
+        const photo = await fetchContactPhoto(socket, valid.jid)
+        if (!photo.available) return json(response, 404, { error: 'contact_photo_unavailable', reason: photo.reason, whatsappCode: photo.whatsappCode, message: contactPhotoUnavailableMessage(photo.reason) })
+        json(response, 200, { jid: valid.jid, mimetype: photo.mimetype, extension: photo.extension, bytes: photo.image.length, data: photo.image.toString('base64') })
+      }).catch((error) => json(response, 422, { error: 'contact_photo_failed', message: error.message }))
       return
     }
     if (request.method === 'GET' && url.pathname === '/coverage') {

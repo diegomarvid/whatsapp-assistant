@@ -10,6 +10,8 @@ import { startStubBridge } from './helpers/stub-bridge.js'
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const cli = path.join(root, 'bin', 'wa.js')
 
+const CONTACT_PHOTO = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46])
+
 const fixtures = {
   health: { connection: 'open', lastError: null },
   coverage: { status: 'fresh', fresh: true, reasons: [] },
@@ -55,6 +57,11 @@ const fixtures = {
       },
     },
     '/groups/member-add-mode': { updated: true },
+  },
+  postHandlers: {
+    '/contacts/photo': ({ jid }) => (jid === '111@lid'
+      ? { body: { jid, mimetype: 'image/jpeg', extension: 'jpg', bytes: CONTACT_PHOTO.length, data: CONTACT_PHOTO.toString('base64') } }
+      : { status: 404, body: { error: 'contact_photo_unavailable', reason: 'not_found', whatsappCode: 404, message: 'WhatsApp no devuelve foto de perfil para este contacto: no tiene una o su privacidad no deja verla.' } }),
   },
 }
 
@@ -307,6 +314,44 @@ test('groups photo sends the absolute image path for a known group only', async 
   } finally {
     await fs.rm(image, { force: true })
   }
+})
+
+test('contacts photo saves the profile photo of a resolved contact and prints its absolute path', async () => {
+  const out = path.join(bridge.stateRoot, 'nested', 'gisell.jpg')
+  const result = await wa('contacts', 'photo', 'Gisell', '--out', out)
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(result.stdout.trim(), path.resolve(out))
+  assert.deepEqual(await fs.readFile(out), CONTACT_PHOTO)
+  assert.deepEqual(lastWrite(), { path: '/contacts/photo', query: {}, body: { jid: '111@lid' } })
+
+  const byDefault = await wa('contacts', 'photo', 'Gisell')
+  assert.equal(byDefault.status, 0, byDefault.stderr)
+  const file = byDefault.stdout.trim()
+  try {
+    assert.match(file, /^\/tmp\/wa-photo-gisell-\d+\.jpg$/)
+    assert.deepEqual(await fs.readFile(file), CONTACT_PHOTO)
+  } finally {
+    await fs.rm(file, { force: true })
+  }
+})
+
+test('contacts photo fails clearly without a visible photo, and only for a person', async () => {
+  const hidden = await wa('contacts', 'photo', 'Flor')
+  assert.notEqual(hidden.status, 0)
+  assert.equal(hidden.stdout, '')
+  assert.match(hidden.stderr, /no tiene una o su privacidad no deja verla/)
+  assert.deepEqual(lastWrite().body, { jid: '222@lid' })
+
+  const writes = bridge.writes.length
+  const group = await wa('contacts', 'photo', 'work@g.us')
+  assert.notEqual(group.status, 0)
+  assert.match(group.stderr, /not a person/)
+  const missing = await wa('contacts', 'photo')
+  assert.notEqual(missing.status, 0)
+  assert.match(missing.stderr, /wa contacts photo/)
+  const noOut = await wa('contacts', 'photo', 'Gisell', '--out')
+  assert.notEqual(noOut.status, 0)
+  assert.equal(bridge.writes.length, writes)
 })
 
 test('react targets the selected message id', async () => {
