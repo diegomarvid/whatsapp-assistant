@@ -126,6 +126,24 @@ test('the socket still sets a group photo through the bundled image library', as
   assert.ok(square.length > 0, 'sharp must load in this installation')
 })
 
+test('the socket still fetches a contact profile photo URL', async () => {
+  // wa contacts photo calls profilePictureUrl(jid, 'image', timeoutMs) and
+  // downloads the returned URL (src/contact-photo.js). WhatsApp's "no photo"
+  // and "privacy" answers must still reject with a Boom whose data is the
+  // numeric code (404 item-not-found, 401 not-authorized).
+  const { readFile } = await import('node:fs/promises')
+  const lib = path.dirname(fileURLToPath(import.meta.resolve('baileys')))
+  const chats = await readFile(path.join(lib, 'Socket', 'chats.js'), 'utf8')
+  assert.match(chats, /const profilePictureUrl = async \(jid, type = 'preview', timeoutMs\) =>/, 'profilePictureUrl(jid, type, timeoutMs) must still be defined by the chats socket')
+  assert.match(chats, /\bprofilePictureUrl,/, 'profilePictureUrl must still be returned by the chats socket')
+  assert.match(chats, /const picture = \{ tag: 'picture', attrs: \{ type, query: 'url' \} \};/, 'the requested type (image = full size) must still be sent as the picture type')
+  assert.match(chats, /const child = getBinaryNodeChild\(result, 'picture'\);\s*return child\?\.attrs\?\.url;/, 'profilePictureUrl must still resolve to the picture URL, or undefined without one')
+  const socket = await readFile(path.join(lib, 'Socket', 'socket.js'), 'utf8')
+  assert.match(socket, /if \(result && 'tag' in result\) \{\s*assertNodeErrorFree\(result\);/, 'query must still reject WhatsApp <error> answers')
+  const generic = await readFile(path.join(lib, 'WABinary', 'generic-utils.js'), 'utf8')
+  assert.match(generic, /throw new Boom\(errNode\.attrs\.text \|\| 'Unknown error', \{ data: \+errNode\.attrs\.code \}\);/, 'a WhatsApp <error> must still carry its numeric code as Boom data')
+})
+
 test('the socket still sets who can add participants to a group', async () => {
   // wa groups create and wa groups member-add call groupMemberAddMode(jid,
   // 'all_member_add' | 'admin_add'); groups detail reads metadata.memberAddMode.

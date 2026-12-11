@@ -609,6 +609,7 @@ siempre vuelve a revisar los grupos actuales para poder descubrir nuevos.
 | `wa files contacto` / `wa file contacto <message-id>` | Lista o descarga un documento entrante seleccionado. |
 | `wa locations contacto` | Devuelve coordenadas y datos de ubicación como JSON factual. |
 | `wa contacts contacto` | Devuelve tarjetas de contacto/vCard como JSON factual. |
+| `wa contacts photo contacto [--out archivo.jpg]` | Baja la foto de perfil actual del contacto (alias, teléfono o JID; resuelve el LID vigente) e imprime su path absoluto: `--out` o `/tmp/wa-photo-<alias>-<ts>.jpg`. No la guarda en el mirror. Si no tiene foto o su privacidad no deja verla, sale con error y lo dice. |
 | `wa polls contacto` | Devuelve pregunta y opciones de encuestas, sin inferir intención ni votos. |
 | `wa message contacto <message-id>` | Devuelve el evento normalizado completo, incluidos los datos estructurados. |
 
@@ -792,6 +793,7 @@ ser loopback-only.
 | `POST /groups/create` | Crea un grupo (`subject`, `participants` como JIDs de personas, `requestId` idempotente) y devuelve participantes y `notAdded`. Sólo con el token del dueño. |
 | `POST /groups/member-add-mode` | Cambia quién puede agregar participantes (`jid`, `mode`: `all_member_add` o `admin_add`). Sólo con el token del dueño. |
 | `POST /groups/photo` | Pone la foto de un grupo (`jid` del grupo y `filePath` absoluto de una imagen). Sólo con el token del dueño. |
+| `POST /contacts/photo` | Foto de perfil actual de un contacto (`jid` de persona): devuelve `mimetype`, `bytes` y la imagen en base64 (`data`); `404 contact_photo_unavailable` si no tiene o su privacidad no la deja ver. No guarda nada. Sólo con el token del dueño. |
 | `POST /messages/send` | Envía texto, opcionalmente citando un mensaje (usa el envelope raw local para que la cita de media renderice) y con menciones. |
 | `POST /messages/react` | Reacciona a un mensaje concreto. |
 | `POST /documents/send` / `POST /media/send` | Envía documento, imagen, video o audio desde un path local. |

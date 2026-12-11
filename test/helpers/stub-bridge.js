@@ -29,7 +29,14 @@ export async function startStubBridge({ fixtures }) {
       let body = ''
       request.on('data', (chunk) => { body += chunk })
       request.on('end', () => {
-        writes.push({ path: url.pathname, query: Object.fromEntries(url.searchParams), body: body ? JSON.parse(body) : null })
+        const parsed = body ? JSON.parse(body) : null
+        writes.push({ path: url.pathname, query: Object.fromEntries(url.searchParams), body: parsed })
+        // A handler answers per request body, including error statuses.
+        const handler = fixtures.postHandlers?.[url.pathname]
+        if (handler) {
+          const answer = handler(parsed)
+          return json(answer.status || 200, answer.body)
+        }
         json(200, fixtures.postResponses?.[url.pathname] || { ok: true, id: 'STUB-SENT-ID' })
       })
       return

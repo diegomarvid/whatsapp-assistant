@@ -23,6 +23,7 @@ test('help gives a new user and an AI an actionable onboarding path', () => {
   assert.match(result.stdout, /wa help commands/)
   assert.match(result.stdout, /wa image <alias or phone> <message-id>/)
   assert.match(result.stdout, /wa locations\|contacts\|polls\|calls\|links/)
+  assert.match(result.stdout, /wa contacts photo <alias\|phone\|jid> \[--out <archivo\.jpg>\]/)
   assert.doesNotMatch(result.stdout, /image-text/)
 })
 
