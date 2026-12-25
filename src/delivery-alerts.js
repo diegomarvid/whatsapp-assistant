@@ -2,13 +2,13 @@ import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { runAdapterCommand } from './review-adapter.js'
-import { scheduledStatusLabel } from './scheduled-messages.js'
+import { cancelReasonText, scheduledStatusLabel, waitReasonText } from './scheduled-messages.js'
 
 // Owner-facing alerts: a scheduled message that did not go out (failed,
-// uncertain or expired) and a WhatsApp link that stopped delivering or
-// recovered (link-health.js). An explicitly configured command receives a
-// one-line summary as its last argument and a JSON payload on stdin; without
-// one, macOS shows a local notification. An alert never contains message
+// uncertain, expired, or canceled because someone wrote first) and a WhatsApp
+// link that stopped delivering or recovered (link-health.js). An explicitly
+// configured command receives a one-line summary as its last argument and a
+// JSON payload on stdin; without one, macOS shows a local notification. An alert never contains message
 // text: the owner reads it with `wa schedule show <id>` or `wa doctor`.
 export function validateAlertCommand(command) {
   if (!Array.isArray(command) || !command.length || command.some((part) => typeof part !== 'string' || !part || part.includes('\0')) || !path.isAbsolute(command[0])) {
@@ -18,8 +18,12 @@ export function validateAlertCommand(command) {
 }
 
 export function alertSummary(message) {
+  if (message.cancelReason) {
+    return `WhatsApp Assistant: el mensaje programado ${message.id.slice(0, 8)} para ${message.target} no sale: ${cancelReasonText(message)}. Ver: wa schedule show ${message.id}`
+  }
   const status = scheduledStatusLabel(message)
-  const reason = message.lastError ? ` ${message.lastError}` : ''
+  const waiting = message.waitReason ? ` No pude comprobar si ya habían escrito: ${waitReasonText(message.waitReason)}.` : ''
+  const reason = `${message.lastError ? ` ${message.lastError}` : ''}${waiting}`
   return `WhatsApp Assistant: el mensaje programado ${message.id.slice(0, 8)} para ${message.target} quedó ${status}.${reason} Ver: wa schedule show ${message.id}`
 }
 
@@ -35,6 +39,7 @@ export function alertPayload(message) {
     dueAt: message.dueAt,
     attempts: message.attempts,
     nextAttemptAt: message.nextAttemptAt || null,
+    ...(message.condition ? { cancelReason: message.cancelReason || null, waitReason: message.waitReason || null } : {}),
   }
 }
 

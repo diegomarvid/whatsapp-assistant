@@ -77,6 +77,16 @@ test('the socket exposes on-demand history and placeholder resend', async () => 
   }
 })
 
+test('says when events are still buffered and when a view-once came without content', async () => {
+  // A conditional scheduled message goes out only if nothing is waiting inside
+  // the socket (src/server.js inboundLink), and a view-once counts as an answer.
+  const { readFile } = await import('node:fs/promises')
+  const lib = path.dirname(fileURLToPath(import.meta.resolve('baileys')))
+  assert.match(await readFile(path.join(lib, 'Utils', 'event-buffer.js'), 'utf8'), /\bisBuffering\(\) \{/)
+  assert.match(await readFile(path.join(lib, 'Types', 'Events.d.ts'), 'utf8').catch(() => '') + await readFile(path.join(lib, 'Utils', 'event-buffer.d.ts'), 'utf8'), /isBuffering\(\): boolean/)
+  assert.match(await readFile(path.join(lib, 'Utils', 'decode-wa-message.js'), 'utf8'), /key\.isViewOnce = true/)
+})
+
 test('keeps the surface verified sends depend on', async () => {
   // A send only counts when the recipient has a device and the server acked
   // the exact message ID (src/verified-send.js).

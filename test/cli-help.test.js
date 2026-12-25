@@ -129,3 +129,16 @@ test('automation help documents observation, judge, human control and outcomes',
   assert.equal(result.status, 0)
   for (const term of ['wa automation prompt add', '--mode observe|live', '--judge', 'human|release', 'wa automation decision', 'wa automation result', 'no se convierte en envíos', 'inciertos no se reintentan']) assert.ok(result.stdout.includes(term), term)
 })
+
+test('scheduling help tells a message that always goes out from one that waits for an answer', () => {
+  const help = (...topic) => spawnSync(process.execPath, [cli, ...topic], { encoding: 'utf8' }).stdout
+  assert.match(help('--help'), /wa schedule add --at <ISO-with-timezone> --if-no-reply <alias or phone> <message>/)
+  assert.match(help('--help'), /--if-no-reply-from <person>.* <group> <message>/)
+  assert.match(help('help', 'ai'), /sale siempre[\s\S]*se cancela si escribe antes[\s\S]*--if-no-reply ana/)
+  assert.match(help('help', 'commands'), /wa schedule add\|list\|show\|cancel\|alerts .*--if-no-reply/)
+  const schedule = help('help', 'schedule')
+  assert.match(schedule, /Sin opciones sale siempre/)
+  assert.match(schedule, /En un grupo siempre hay que nombrar a la persona/)
+  assert.match(schedule, /No se reactiva solo/)
+  assert.match(schedule, /Ante la duda no sale/)
+})

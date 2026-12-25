@@ -12,6 +12,22 @@ export const RETRY_DELAYS_MS = [2 * 60 * 1000, 10 * 60 * 1000]
 // WhatsApp message status values reported by receipts (proto.WebMessageInfo.Status).
 export const RECEIPT_STATUS = { DELIVERY_ACK: 3, READ: 4, PLAYED: 5 }
 const ACTIVE_STATUSES = new Set(['scheduled', 'sending', 'uncertain', 'failed'])
+// How often a conditional entry records up to when its chats were checked.
+const COVERAGE_CHECKPOINT_MS = 60 * 60 * 1000
+
+// Why a conditional entry that is due is being held back.
+const WAIT_REASONS = {
+  disconnected: 'WhatsApp está desconectado',
+  ingestion_unhealthy: 'hubo un error al guardar mensajes que llegaron',
+  link_unhealthy: 'WhatsApp todavía no terminó de entregar los mensajes pendientes',
+  link_settling: 'todavía están entrando mensajes de la última conexión',
+  chat_behind: 'WhatsApp tiene en ese chat un mensaje que no llegó a este dispositivo',
+  recipient_changed: 'el destinatario ahora corresponde a otro chat, que no se estaba mirando',
+}
+
+export function waitReasonText(code) {
+  return WAIT_REASONS[code] || code
+}
 
 function newId() {
   return crypto.randomUUID().replace(/-/g, '')
@@ -82,6 +98,12 @@ function normalizeEntry(entry) {
   }
 }
 
+// A claimed entry that is not going to be sent now never used its attempt.
+function unclaim(message, fields) {
+  if (message.status === 'sending') message.attempts -= 1
+  Object.assign(message, fields)
+}
+
 function deliveryFields(delivery) {
   if (!delivery) return {}
   return {
@@ -103,6 +125,7 @@ export function deliveryState(message) {
 
 function statusForList(message, now) {
   if (message.status === 'scheduled' && message.nextAttemptAt) return 'retrying'
+  if (message.status === 'scheduled' && message.waitReason) return 'waiting'
   if (message.status === 'scheduled' && new Date(message.dueAt).valueOf() <= now) return 'overdue'
   // A sent entry shows what WhatsApp confirmed: delivered/read once a receipt
   // arrives, sent once the server acked it. Entries sent before 0.12.2 had no
@@ -125,7 +148,7 @@ function timezoneLabel(date, timeZone) {
   return `${timeZone}, UTC${offset === 'GMT' ? '+00:00' : offset.replace(/^GMT/, '')}`
 }
 
-export function formatScheduledMessage(message, { now = Date.now(), timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone } = {}) {
+export function scheduledTimeLabel(message, { timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone } = {}) {
   const dueAt = new Date(message.dueAt)
   const localTime = new Intl.DateTimeFormat('es-UY', {
     timeZone,
@@ -133,7 +156,54 @@ export function formatScheduledMessage(message, { now = Date.now(), timeZone = I
     timeStyle: 'short',
     hourCycle: 'h23',
   }).format(dueAt)
-  return `${message.id} — ${statusForList(message, now)} — ${localTime} (${timezoneLabel(dueAt, timeZone)}) — ${message.target}: ${message.text}`
+  return `${localTime} (${timezoneLabel(dueAt, timeZone)})`
+}
+
+// One entry for `--json`: what the owner scheduled and how it ended, without
+// the bookkeeping the bridge keeps to evaluate a condition.
+export function scheduledMessageJson(message, now = Date.now()) {
+  const { condition, cancelReason = null, waitReason = null, ...entry } = message
+  return {
+    ...entry,
+    state: statusForList(message, now),
+    condition: condition ? {
+      type: condition.type,
+      since: new Date(condition.createdAt * 1000).toISOString(),
+      people: condition.people.map((person) => person.label),
+      chats: condition.chats.map(({ kind, label }) => ({ kind, label })),
+    } : null,
+    cancelReason,
+    waitReason,
+  }
+}
+
+function joinNames(names) {
+  return names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} ni ${names.at(-1)}`
+}
+
+// "si no escribe antes Ana", or null for a message that always goes out.
+export function conditionLabel(message) {
+  if (!message.condition) return null
+  const names = message.condition.people.map((person) => person.label)
+  return `si no escribe${names.length > 1 ? 'n' : ''} antes ${joinNames(names)}`
+}
+
+export function watchedChatsLabel(message) {
+  return message.condition.chats.map((chat) => (chat.kind === 'group' ? `el grupo ${chat.label}` : `el chat directo con ${chat.label}`)).join(' y ')
+}
+
+// Who wrote, where and when; never what they wrote.
+export function cancelReasonText(message, { timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone } = {}) {
+  const reason = message.cancelReason
+  if (!reason) return null
+  const place = reason.chatKind === 'group' ? `el grupo ${reason.chatLabel}` : 'el chat directo'
+  const who = reason.code === 'owner_messaged' ? 'escribiste vos' : `escribió ${reason.person}`
+  return `${who} en ${place} (${localTime(reason.at, timeZone)})`
+}
+
+export function formatScheduledMessage(message, { now = Date.now(), timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone } = {}) {
+  const condition = conditionLabel(message)
+  return `${message.id} — ${statusForList(message, now)} — ${scheduledTimeLabel(message, { timeZone })} — ${message.target}${condition ? ` [${condition}]` : ''}: ${message.text}`
 }
 
 function localTime(iso, timeZone) {
@@ -146,9 +216,13 @@ export function describeScheduledMessage(message, { now = Date.now(), timeZone =
   const lines = [
     `ID: ${message.id}`,
     `Estado: ${statusForList(message, now)}`,
-    `Programado: ${formatScheduledMessage(message, { now, timeZone }).split(' — ').slice(2, 3)[0]}`,
+    `Programado: ${scheduledTimeLabel(message, { timeZone })}`,
     `Destinatario: ${message.target}${message.alias ? ` (alias ${message.alias}, se vuelve a resolver al enviar)` : ''}`,
   ]
+  if (message.condition) lines.push(`Condición: sale sólo ${conditionLabel(message)} (mira ${watchedChatsLabel(message)})`)
+  if (message.cancelReason) lines.push(`Cancelado porque: ${cancelReasonText(message, { timeZone })}`)
+  if (message.waitReason && message.status !== 'canceled') lines.push(`${message.status === 'scheduled' ? 'En espera porque' : 'No se pudo comprobar la condición porque'}: ${waitReasonText(message.waitReason)}`)
+  if (message.alertError) lines.push(`Aviso: ${message.alertError}`)
   if (message.deliveredJid) lines.push(`Destino usado: ${message.deliveredJid}${message.recipientDevices ? ` (${message.recipientDevices} dispositivo${message.recipientDevices === 1 ? '' : 's'})` : ''}`)
   if (message.status === 'sent') {
     lines.push(`Servidor WhatsApp: ${message.serverAckAt ? `ack ${localTime(message.serverAckAt, timeZone)}` : 'sin ack registrado (enviado antes de 0.12.2: no verificado)'}`)
@@ -244,7 +318,7 @@ export class ScheduledMessages {
     })
   }
 
-  async add({ target, jid, alias = null, phone = null, originalJid = null, text, at }) {
+  async add({ target, jid, alias = null, phone = null, originalJid = null, text, at, condition = null }) {
     if (!target || !jid || !text?.trim()) throw new Error('A recipient and non-empty message are required.')
     const dueAt = validDate(at)
     const delay = dueAt.valueOf() - this.now()
@@ -255,6 +329,7 @@ export class ScheduledMessages {
         id: newId(), requestId: newId(), target, jid, alias, ...trustedPhoneIdentity({ jid, phone, originalJid }),
         text: text.trim(), dueAt: dueAt.toISOString(), requestedAt: at,
         createdAt: new Date(this.now()).toISOString(), status: 'scheduled', attempts: 0,
+        ...(condition ? { condition } : {}),
       })
       queue.messages.push(message)
       return { value: structuredClone(message) }
@@ -284,17 +359,64 @@ export class ScheduledMessages {
     })
   }
 
-  async claimDue() {
+  // `accept` leaves entries in the queue untouched, without using an attempt.
+  async claimDue({ accept = () => true } = {}) {
     return this.mutate(async (queue) => {
       const message = queue.messages
         .filter((entry) => entry.status === 'scheduled' && new Date(entry.dueAt).valueOf() <= this.now()
-          && (!entry.nextAttemptAt || new Date(entry.nextAttemptAt).valueOf() <= this.now()))
+          && (!entry.nextAttemptAt || new Date(entry.nextAttemptAt).valueOf() <= this.now()) && accept(entry))
         .sort((a, b) => new Date(a.dueAt) - new Date(b.dueAt))[0]
       if (!message) return { value: null, save: false }
       message.status = 'sending'
       message.attempts += 1
       message.lastAttemptAt = new Date(this.now()).toISOString()
       message.nextAttemptAt = null
+      return { value: structuredClone(message) }
+    })
+  }
+
+  // Someone wrote first: final, with the evidence.
+  async cancelAnswered(id, cancelReason) {
+    return this.transition(id, ['scheduled', 'sending'], (message) => unclaim(message, {
+      status: 'canceled', cancelReason, waitReason: null, nextAttemptAt: null,
+    }))
+  }
+
+  // Whether someone wrote cannot be told right now. Recorded only once due:
+  // before that, a passing disconnection holds nothing back.
+  async keepWaiting(id, waitReason) {
+    return this.mutate(async (queue) => {
+      const message = queue.messages.find((entry) => entry.id === id)
+      const due = message && new Date(message.dueAt).valueOf() <= this.now()
+      if (!due || !['scheduled', 'sending'].includes(message.status) || (message.status === 'scheduled' && message.waitReason === waitReason)) return { value: message ? structuredClone(message) : null, save: false }
+      unclaim(message, { status: 'scheduled', waitReason })
+      return { value: structuredClone(message) }
+    })
+  }
+
+  // Nobody wrote up to `coveredThrough` (one time per watched chat). Kept on
+  // disk so a chat whose last messages are later pruned still counts as seen.
+  async confirmCoverage(id, coveredThrough) {
+    return this.mutate(async (queue) => {
+      const message = queue.messages.find((entry) => entry.id === id && entry.status === 'scheduled')
+      if (!message) return { value: null, save: false }
+      const checkpoint = this.now() - message.condition.confirmedAt * 1000 >= COVERAGE_CHECKPOINT_MS
+        && message.condition.chats.some((chat, index) => coveredThrough[index] > chat.coveredThrough)
+      if (checkpoint) {
+        message.condition.confirmedAt = Math.floor(this.now() / 1000)
+        message.condition.chats.forEach((chat, index) => { chat.coveredThrough = coveredThrough[index] })
+      }
+      const resumed = Boolean(message.waitReason)
+      if (resumed) message.waitReason = null
+      return { value: structuredClone(message), save: checkpoint || resumed }
+    })
+  }
+
+  async recordAlertFailure(id, alertError) {
+    return this.mutate(async (queue) => {
+      const message = queue.messages.find((entry) => entry.id === id)
+      if (!message) return { value: null, save: false }
+      message.alertError = alertError
       return { value: structuredClone(message) }
     })
   }

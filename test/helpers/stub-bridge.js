@@ -59,7 +59,7 @@ export async function startStubBridge({ fixtures }) {
       const jid = url.searchParams.get('jid')
       if (!jid) return json(200, fixtures.groups || { groups: [] })
       const group = (fixtures.groups?.groups || []).find((item) => item.jid === jid)
-      return group ? json(200, { group: { ...group, participants: [] } }) : json(404, { error: 'group_not_found' })
+      return group ? json(200, { group: { ...group, participants: group.participants || [] } }) : json(404, { error: 'group_not_found' })
     }
     return json(404, { error: 'not_found' })
   })

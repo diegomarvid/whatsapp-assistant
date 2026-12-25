@@ -14,11 +14,12 @@ function unwrapSafeContent(message) {
   let ephemeral = false
   let ephemeralExpirationSeconds = null
   let edited = false
+  let editOfMessageId = null
   // Do not unwrap view-once containers. Their content is intentionally not
   // exposed through this assistant, even though Baileys can technically unwrap
   // them for protocol operations.
   for (let depth = 0; depth < 5; depth += 1) {
-    if (content.viewOnceMessage || content.viewOnceMessageV2 || content.viewOnceMessageV2Extension) return { content, ephemeral, ephemeralExpirationSeconds, edited, viewOnce: true }
+    if (content.viewOnceMessage || content.viewOnceMessageV2 || content.viewOnceMessageV2Extension) return { content, ephemeral, ephemeralExpirationSeconds, edited, editOfMessageId, viewOnce: true }
     if (content.ephemeralMessage?.message) {
       ephemeralExpirationSeconds = numberOrNull(content.ephemeralMessage.ephemeralExpiration) || ephemeralExpirationSeconds
       content = content.ephemeralMessage.message
@@ -30,10 +31,15 @@ function unwrapSafeContent(message) {
     if (content.groupStatusMessage?.message) { content = content.groupStatusMessage.message; continue }
     if (content.groupStatusMessageV2?.message) { content = content.groupStatusMessageV2.message; continue }
     if (content.editedMessage?.message) { content = content.editedMessage.message; edited = true; continue }
-    if (content.protocolMessage?.editedMessage) { content = content.protocolMessage.editedMessage; edited = true; continue }
+    if (content.protocolMessage?.editedMessage) {
+      editOfMessageId = content.protocolMessage.key?.id || editOfMessageId
+      content = content.protocolMessage.editedMessage
+      edited = true
+      continue
+    }
     break
   }
-  return { content, ephemeral, ephemeralExpirationSeconds, edited, viewOnce: false }
+  return { content, ephemeral, ephemeralExpirationSeconds, edited, editOfMessageId, viewOnce: false }
 }
 
 function interactiveResponse(content) {
@@ -240,7 +246,11 @@ export function safeMessage(message, { source = 'history', capturedAt = Math.flo
     ephemeral: wrapper.ephemeral,
     ephemeralExpirationSeconds: wrapper.ephemeralExpirationSeconds,
     edited: wrapper.edited,
-    viewOnce: wrapper.viewOnce,
+    // The message this envelope edits; the envelope itself has its own id.
+    editOfMessageId: wrapper.editOfMessageId,
+    // A companion may be told that a view-once message exists without getting
+    // any content for it; the key is then the only thing that says so.
+    viewOnce: wrapper.viewOnce || Boolean(message.key?.isViewOnce),
     deleted: false,
     deletedAt: null,
     receipts: normalizedReceipts(message.userReceipt),

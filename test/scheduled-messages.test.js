@@ -3,7 +3,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { DEFAULT_MAX_DELIVERY_DELAY_MS, formatScheduledMessage, ScheduledMessages, trustedPhoneIdentity } from '../src/scheduled-messages.js'
+import { conditionLabel, DEFAULT_MAX_DELIVERY_DELAY_MS, describeScheduledMessage, formatScheduledMessage, scheduledMessageJson, ScheduledMessages, trustedPhoneIdentity } from '../src/scheduled-messages.js'
 
 async function queueFor(context, { now = Date.parse('2026-08-01T12:00:00-03:00') } = {}) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'wa-scheduled-'))
@@ -133,4 +133,43 @@ test('a retry is never scheduled past the delivery window', async (context) => {
   await queue.claimDue()
   const result = await queue.failAttempt(created.id, new Error('no device'), { retryable: true })
   assert.equal(result.status, 'failed')
+})
+
+test('a queue written before conditions existed reads the same', async (context) => {
+  const { filename, queue } = await queueFor(context)
+  const base = { target: 'Ana', jid: '100000000000001@lid', alias: null, phone: null, originalJid: null, text: 'Hola', dueAt: '2026-08-03T13:00:00.000Z', requestedAt: '2026-08-03T10:00:00-03:00', createdAt: '2026-08-01T15:00:00.000Z' }
+  const messages = [
+    { ...base, id: 'pending', requestId: 'r1', status: 'scheduled', attempts: 0 },
+    { ...base, id: 'done', requestId: 'r2', status: 'sent', attempts: 1, messageId: 'WA-1', serverAckAt: '2026-08-03T13:00:01.000Z' },
+    { ...base, id: 'stopped', requestId: 'r3', status: 'canceled', attempts: 0 },
+  ]
+  await fs.writeFile(filename, JSON.stringify({ version: 2, messages }))
+  const read = await queue.list({ all: true })
+  assert.deepEqual(read.map((message) => [message.id, message.status]), [['pending', 'scheduled'], ['done', 'sent'], ['stopped', 'canceled']])
+  const options = { now: Date.parse('2026-08-01T16:00:00.000Z'), timeZone: 'America/Montevideo' }
+  assert.match(formatScheduledMessage(read[0], options), /^pending — scheduled — .* — Ana: Hola$/)
+  for (const message of read) assert.doesNotMatch(describeScheduledMessage(message, options), /Condición|Cancelado porque|En espera/)
+})
+
+test('a message without a condition is stored without any trace of one', async (context) => {
+  const { filename, queue } = await queueFor(context)
+  await queue.add({ target: 'Ana', jid: 'ana@lid', text: 'Hola', at: '2026-08-03T21:00:00-03:00' })
+  const [stored] = JSON.parse(await fs.readFile(filename, 'utf8')).messages
+  assert.deepEqual(['condition', 'cancelReason', 'waitReason', 'alertError'].filter((key) => key in stored), [])
+})
+
+test('JSON output has the same shape with and without a condition, and hides the bookkeeping', () => {
+  const now = Date.parse('2026-08-01T12:00:00-03:00')
+  const plain = { id: 'a', target: 'Ana', text: 'Hola', status: 'scheduled', dueAt: '2026-08-03T13:00:00.000Z' }
+  const conditional = {
+    ...plain,
+    condition: {
+      type: 'no_reply', createdAt: now / 1000, confirmedAt: now / 1000, people: [{ label: 'Ana', jids: ['ana@lid'] }, { label: 'Beto', jids: ['beto@lid'] }],
+      chats: [{ kind: 'group', label: 'Equipo', jids: ['equipo@g.us'], knownIds: ['X'], coveredThrough: 1 }],
+    },
+  }
+  assert.deepEqual(scheduledMessageJson(plain, now), { ...plain, state: 'scheduled', condition: null, cancelReason: null, waitReason: null })
+  assert.deepEqual(scheduledMessageJson(conditional, now).condition, { type: 'no_reply', since: '2026-08-01T15:00:00.000Z', people: ['Ana', 'Beto'], chats: [{ kind: 'group', label: 'Equipo' }] })
+  assert.equal(conditionLabel(plain), null)
+  assert.equal(conditionLabel(conditional), 'si no escriben antes Ana ni Beto')
 })

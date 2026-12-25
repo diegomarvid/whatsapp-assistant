@@ -583,7 +583,7 @@ interpretación sigue en la IA que invoca el CLI.
 | `wa groups find maspeak` | Muestra grupos ya confirmados y propone candidatos recientes. |
 | `wa groups inspect <jid>` | Lee título, descripción y mensajes recientes antes de clasificar. |
 | `wa groups add maspeak <jid>` | Guarda un grupo confirmado en la lista privada. |
-| `wa groups participants <jid>` | Lista participantes y rol de un grupo para poder mencionarlos explícitamente. |
+| `wa groups participants <jid>` | Lista participantes, nombre conocido y rol de un grupo para poder mencionarlos explícitamente. |
 | `wa coverage <grupo-jid>` | Verifica cobertura de un grupo usando su JID `…@g.us`. |
 | `wa groups create "<nombre>" <contacto>... [--admins-add]` | Crea un grupo con las personas pedidas (sólo ante pedido explícito). Por defecto cualquier participante puede agregar gente; `--admins-add` lo deja sólo para admins. Resuelve cada contacto como `send`, no repite la creación si se pierde la respuesta e informa a quién WhatsApp no sumó (por ejemplo, porque su privacidad exige invitación). |
 | `wa groups member-add <grupo-jid> all\|admins` | Cambia quién puede agregar participantes. `wa groups create` deja por defecto `all` (cualquiera); `--admins-add` lo limita a los admins. |
@@ -630,10 +630,12 @@ acopla el bridge a un runtime concreto de IA.
 | `wa react contacto latest-incoming 👍` | Reacciona al último mensaje entrante confirmado. |
 | `wa reply contacto latest-incoming "Entendido"` | Responde citando un mensaje concreto. |
 | `wa send contacto "mensaje"` | Envía un texto. |
-| `wa schedule add --at 2026-08-03T21:00:00-03:00 contacto "mensaje"` | Programa un texto explícitamente pedido; la hora lleva timezone. |
-| `wa schedule list` / `wa schedule list --all` | Muestra la cola activa en hora local, o también el historial con `sent`, `delivered` o `read` según lo que confirmó WhatsApp. |
-| `wa schedule show <id>` / `wa schedule cancel <id>` | Abre un mensaje programado (destino usado, ack del servidor, entregado, leído, motivo de falla) o lo cancela antes de que empiece el envío. |
-| `wa schedule alerts set /ruta/absoluta/comando [args...]` | Define cómo se avisa un programado `failed`, `uncertain` o `expired`, y también una conexión que dejó de recibir mensajes (un aviso al abrirse y otro al recuperarse); sin comando, macOS muestra una notificación local. `wa schedule alerts test` prueba el aviso sin tocar WhatsApp. |
+| `wa schedule add --at 2026-08-03T21:00:00-03:00 contacto "mensaje"` | Programa un texto explícitamente pedido; la hora lleva timezone. Sale siempre. |
+| `wa schedule add --at 2026-08-03T10:00:00-03:00 --if-no-reply contacto "mensaje"` | Igual, pero se cancela si la persona escribe antes de esa hora. |
+| `wa schedule add --at 2026-08-03T10:00:00-03:00 --if-no-reply-from persona grupo "mensaje"` | En un grupo: se cancela si esa persona escribe antes, ahí o en su chat directo. Se puede repetir. |
+| `wa schedule list` / `wa schedule list --all` | Muestra la cola activa en hora local, o también el historial con `sent`, `delivered` o `read` según lo que confirmó WhatsApp. Con `--json`, para scripts. |
+| `wa schedule show <id>` / `wa schedule cancel <id>` | Abre un mensaje programado (destino usado, ack del servidor, entregado, leído, motivo de falla o de cancelación) o lo cancela antes de que empiece el envío. |
+| `wa schedule alerts set /ruta/absoluta/comando [args...]` | Define cómo se avisa un programado `failed`, `uncertain`, `expired` o cancelado porque la persona escribió, y también una conexión que dejó de recibir mensajes (un aviso al abrirse y otro al recuperarse); sin comando, macOS muestra una notificación local. `wa schedule alerts test` prueba el aviso sin tocar WhatsApp. |
 | `wa send-file contacto /ruta/resumen.pdf "mensaje"` | Envía un archivo como documento. |
 | `wa send-image contacto /ruta/foto.jpg "caption" --reply-to latest-incoming` | Envía una imagen nativa, opcionalmente citando un mensaje. |
 | `wa send-video contacto /ruta/video.mp4 "caption"` | Envía un video nativo. |
@@ -674,6 +676,13 @@ Los mensajes programados re-resuelven el destinatario al enviar (un alias se
 vuelve a buscar). Si no salió nada, se reintentan hasta tres veces dentro de la
 hora de entrega y después quedan `failed` con el motivo; cada `failed`,
 `uncertain` o `expired` se avisa con `wa schedule alerts`.
+
+Con `--if-no-reply` un programado sirve de seguimiento: si la persona escribe
+cualquier cosa antes de la hora, se cancela y avisa. En un chat directo también
+lo cancela un mensaje propio. No interpreta qué dice el mensaje, y las
+reacciones no cuentan. Si a la hora el bridge no puede asegurar que recibió
+todos los mensajes, espera hasta una hora y después vence con aviso: ante la
+duda no sale. Detalles en `wa help schedule`.
 
 ## 🏗️ Cómo se mantiene actualizado
 

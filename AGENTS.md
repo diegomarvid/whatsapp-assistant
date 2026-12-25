@@ -56,6 +56,13 @@ link unhealthy and send one owner alert (and one on recovery) through the
 `wa schedule alerts` channel. After any bridge restart, verify `healthy: true`,
 not only `open`.
 
+`wa schedule add --if-no-reply` (`src/scheduled-condition.js`,
+`src/conditional-schedule.js`) sends only when the bridge can prove that nobody
+wrote. Any doubt means waiting and then expiring, never sending. Its entries
+stay in their own file so an older bridge cannot send them unconditionally, and
+`POST /scheduled` must not answer 404 or 405: the CLI reads those as an old
+bridge. Only the full token may call it.
+
 ## Bridge-change quality gate
 
 Before restarting the LaunchAgent after any bridge or CLI change, run `npm run

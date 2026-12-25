@@ -216,3 +216,35 @@ test('an entry sent before verification is shown as unconfirmed', () => {
   assert.match(formatScheduledMessage(legacy), /— sent \(unconfirmed\) —/)
   assert.match(describeScheduledMessage(legacy), /sin ack registrado/)
 })
+
+test('without a condition gate every due message goes straight to the send', async (context) => {
+  const { queue, message } = await dueQueue(context)
+  const result = await dispatchScheduledMessages({ queue, canSend: () => true, resolveRecipient: async () => 'new@lid', send: async () => ({ sent: true, id: 'WA-1' }), logger })
+  assert.deepEqual(result.sent.map((entry) => entry.id), [message.id])
+  assert.deepEqual([result.canceled, result.waiting], [[], []])
+})
+
+test('the last look before the send can cancel or hold an entry, and the next one still goes out', async (context) => {
+  const { queue, message, setNow } = await dueQueue(context)
+  setNow(Date.parse('2026-08-01T12:00:00-03:00'))
+  const held = await queue.add({ target: 'Held', jid: 'held@lid', text: 'Hola', at: '2026-08-01T12:02:00-03:00' })
+  const free = await queue.add({ target: 'Free', jid: 'free@lid', text: 'Hola', at: '2026-08-01T12:03:00-03:00' })
+  const skipped = await queue.add({ target: 'Skipped', jid: 'skipped@lid', text: 'Hola', at: '2026-08-01T12:01:30-03:00' })
+  setNow(Date.parse('2026-08-01T12:05:00-03:00'))
+  const reason = { code: 'replied', person: 'Sister', chatKind: 'direct', chatLabel: 'Sister', at: '2026-08-01T15:04:00.000Z' }
+  const verdicts = { [message.id]: { state: 'replied', reason }, [held.id]: { state: 'waiting', reason: 'chat_behind' }, [free.id]: { state: 'clear' } }
+  const alerts = []
+  const sends = []
+  const accepted = new Set([message.id, held.id, free.id])
+  const result = await dispatchScheduledMessages({
+    queue, canSend: () => true, resolveRecipient: async (entry) => entry.jid, logger, notify: (entry) => alerts.push(entry.id),
+    accept: (entry) => accepted.has(entry.id),
+    confirm: (entry) => { accepted.delete(entry.id); return verdicts[entry.id] },
+    send: async (entry) => { sends.push(entry.id); return { sent: true, id: 'WA-1' } },
+  })
+  assert.deepEqual(sends, [free.id])
+  assert.deepEqual([result.canceled.map((entry) => entry.id), result.waiting.map((entry) => entry.id)], [[message.id], [held.id]])
+  assert.deepEqual(alerts, [message.id], 'waiting is not announced')
+  const state = Object.fromEntries((await queue.list({ all: true })).map((entry) => [entry.id, [entry.status, entry.attempts]]))
+  assert.deepEqual(state, { [message.id]: ['canceled', 0], [held.id]: ['scheduled', 0], [free.id]: ['sent', 1], [skipped.id]: ['scheduled', 0] })
+})

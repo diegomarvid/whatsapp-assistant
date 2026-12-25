@@ -40,8 +40,23 @@ export async function bridgeRequest(pathname, { method = 'GET', body = undefined
     throw new Error(`WhatsApp observer unavailable: ${error.name === 'TimeoutError' ? 'request timed out' : error.message}`)
   }
   const payload = await response.json().catch(() => ({}))
-  if (!response.ok) throw new Error(payload.message || payload.error || `Bridge request failed (${response.status})`)
+  if (!response.ok) throw Object.assign(new Error(payload.message || payload.error || `Bridge request failed (${response.status})`), { status: response.status })
   return payload
+}
+
+// A message that depends on nobody writing first is created by the bridge: only
+// it knows what the watched chats contain right now. A bridge from before 0.14
+// answers 405 (or 404) and has scheduled nothing.
+export async function createConditionalMessage(body) {
+  try {
+    return (await bridgeRequest('/scheduled', { method: 'POST', body, timeoutMs: 60_000 })).message
+  } catch (error) {
+    if (error.status === 404 || error.status === 405) {
+      throw new Error('No programé nada: el daemon que está corriendo es de una versión anterior y no conoce los programados con condición. Reinicialo con `wa daemon restart` y repetí el comando.')
+    }
+    if (!error.status) throw new Error(`No pude confirmar si quedó programado (${error.message}). Antes de repetir el comando, mirá \`wa schedule list\`.`)
+    throw error
+  }
 }
 
 export async function bridgePost(pathname, body, failureMessage) {
