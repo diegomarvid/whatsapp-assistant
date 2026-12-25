@@ -679,10 +679,10 @@ hora de entrega y después quedan `failed` con el motivo; cada `failed`,
 
 Con `--if-no-reply` un programado sirve de seguimiento: si la persona escribe
 cualquier cosa antes de la hora, se cancela y avisa. En un chat directo también
-lo cancela un mensaje propio. No interpreta qué dice el mensaje, y las
-reacciones no cuentan. Si a la hora el bridge no puede asegurar que recibió
-todos los mensajes, espera hasta una hora y después vence con aviso: ante la
-duda no sale. Detalles en `wa help schedule`.
+lo cancela un mensaje propio, salvo que sea otro programado. No interpreta qué
+dice el mensaje, y las reacciones no cuentan. Si a la hora el bridge no puede
+asegurar que recibió todos los mensajes, espera hasta una hora y después vence
+con aviso: ante la duda no sale. Detalles en `wa help schedule`.
 
 ## 🏗️ Cómo se mantiene actualizado
 

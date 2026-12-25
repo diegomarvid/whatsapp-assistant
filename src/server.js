@@ -10,6 +10,7 @@ import makeWASocket, {
   downloadMediaMessage,
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
+  generateMessageIDV2,
   getKeyAuthor,
   jidNormalizedUser,
   makeCacheableSignalKeyStore,
@@ -115,6 +116,9 @@ let scheduledDispatchRunning = false
 // a delivery/read receipt can be recorded on its entry without reading the
 // queues for every receipt.
 const scheduledSentIds = new Map()
+// IDs reserved for scheduled messages about to be sent: WhatsApp can echo one
+// before its queue entry says it was sent.
+const scheduledReservedIds = new Set()
 let conditionalSchedule = null
 let conditionalDispatchRunning = false
 // Event batches Baileys already handed over that are still being ingested.
@@ -844,7 +848,11 @@ async function dispatchQueue(queue, options = {}) {
     resolveRecipient: resolveScheduledJid,
     send: (message, jid) => sendIdempotently({
       requestId: message.requestId,
-      send: () => deliver(jid, { text: message.text }),
+      send: () => {
+        const messageId = generateMessageIDV2(socket.user?.id)
+        scheduledReservedIds.add(messageId)
+        return deliver(jid, { text: message.text }, { messageId })
+      },
     }),
     notify: (message) => deliveryAlerts.notify(message),
     logger,
@@ -933,6 +941,7 @@ async function startConditionalSchedule() {
     queue: new ScheduledMessages(conditionalMessagesPath),
     mirror: () => ({ messages: cache.messages, chats: cache.chats }),
     link: inboundLink,
+    isScheduledSend: (messageId) => scheduledReservedIds.has(messageId) || scheduledSentIds.has(messageId),
     retainedSince: mirrorRetainedSince,
     aliasesOf: chatAliases,
     groupOf: async (jid) => (await socket.groupFetchAllParticipating())[jid] || null,

@@ -81,7 +81,7 @@ function isNew(message, chat, condition) {
     || (message.source === 'live' && seconds(message.capturedAt) > condition.createdAt && at >= chat.lastKnownTimestamp - LIVE_ORDER_TOLERANCE_SECONDS)
 }
 
-function answerIn(chat, condition, mirror) {
+function answerIn(chat, condition, mirror, isScheduledSend) {
   const ids = new Set(mirror.messages.map((message) => message.id))
   return mirror.messages
     .filter((message) => {
@@ -91,9 +91,11 @@ function answerIn(chat, condition, mirror) {
       if (message.editOfMessageId && (chat.knownIds.includes(message.editOfMessageId) || ids.has(message.editOfMessageId))) return false
       if (chat.kind === 'group') return !message.fromMe && condition.people.some((person) => person.jids.includes(normalized(message.participant)))
       // Writing in the direct chat oneself makes the follow-up stale too, but
-      // only from then on: the late echo of an earlier message does not. In a
-      // group condition the direct chats only show whether the person wrote.
-      if (message.fromMe) return condition.chats[0].kind === 'direct' && seconds(message.timestamp) > condition.createdAt
+      // only from then on: the late echo of an earlier message does not, and
+      // neither does another scheduled message going out (a greeting, or the
+      // first of two follow-ups). In a group condition the direct chats only
+      // show whether the person wrote.
+      if (message.fromMe) return condition.chats[0].kind === 'direct' && seconds(message.timestamp) > condition.createdAt && !isScheduledSend(message.id)
       return true
     })
     .sort((a, b) => seconds(a.timestamp) - seconds(b.timestamp))[0] || null
@@ -128,10 +130,11 @@ export function linkProblem(link) {
 //   waiting — an answer may exist that this device has not seen; not sent.
 //   clear   — the link and every watched chat are complete, and nobody wrote.
 // `jid`, when given, is the chat the message is about to be sent to.
-export function evaluateCondition(condition, { messages, chats, link, jid = null }) {
+// `isScheduledSend` tells own scheduled messages from those written by hand.
+export function evaluateCondition(condition, { messages, chats, link, jid = null, isScheduledSend = () => false }) {
   const mirrors = condition.chats.map((chat) => mirrorOf(chat.jids, { messages, chats }))
   for (const [index, chat] of condition.chats.entries()) {
-    const answer = answerIn(chat, condition, mirrors[index])
+    const answer = answerIn(chat, condition, mirrors[index], isScheduledSend)
     if (answer) return { state: 'replied', reason: cancelReason(answer, chat, condition) }
   }
   const waiting = (reason) => ({ state: 'waiting', reason })

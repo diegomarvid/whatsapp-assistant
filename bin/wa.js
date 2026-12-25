@@ -358,7 +358,7 @@ Matching: palabras o frases completas, sin distinguir mayúsculas ni acentos. No
   --if-no-reply (chat directo): se cancela si la persona escribe antes de la hora. Para un seguimiento.
   --if-no-reply-from <contacto> (grupo, se puede repetir): se cancela si alguna de esas personas escribe en el grupo o en su chat directo. En un grupo siempre hay que nombrar a la persona.
 
-Qué cancela: cualquier mensaje posterior a programarlo (texto, audio, foto, sticker, ver una vez, o uno que no se pudo descifrar), sin mirar qué dice. No cuentan las reacciones, los votos, las llamadas, ni editar o borrar un mensaje de antes. En un chat directo también lo cancela un mensaje tuyo, incluso otro programado que salga antes a la misma persona; en un grupo los tuyos no cuentan.
+Qué cancela: cualquier mensaje posterior a programarlo (texto, audio, foto, sticker, ver una vez, o uno que no se pudo descifrar), sin mirar qué dice. No cuentan las reacciones, los votos, las llamadas, ni editar o borrar un mensaje de antes. En un chat directo también lo cancela un mensaje tuyo, salvo que sea otro programado: podés dejar varios seguimientos a la misma persona y, si contesta, se cancelan todos. En un grupo los tuyos no cuentan.
 
 Queda canceled, con quién escribió, dónde y cuándo en wa schedule show, y se avisa por el mismo canal. No se reactiva solo: si todavía hace falta, programalo de nuevo.
 

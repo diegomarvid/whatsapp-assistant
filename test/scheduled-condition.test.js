@@ -83,6 +83,14 @@ test('writing in the direct chat oneself cancels too; in a group it does not', (
   assert.equal(evaluate(group(), [own, message({ jid: GROUP, fromMe: true, participant: LID })]).state, 'clear')
 })
 
+test('another scheduled message going out does not count as writing oneself', () => {
+  const scheduled = message({ fromMe: true })
+  const byHand = message({ fromMe: true })
+  const isScheduledSend = (id) => id === scheduled.id
+  assert.equal(evaluate(direct(), [scheduled], { isScheduledSend }).state, 'clear')
+  assert.equal(evaluate(direct(), [scheduled, byHand], { isScheduledSend }).reason.messageId, byHand.id)
+})
+
 test('in a group only the named people count, by LID or phone, there or in their direct chat', () => {
   assert.equal(evaluate(group(), [message({ jid: GROUP, participant: OTHER })]).state, 'clear')
   assert.equal(evaluate(group(), [message({ jid: OTHER })]).state, 'clear')

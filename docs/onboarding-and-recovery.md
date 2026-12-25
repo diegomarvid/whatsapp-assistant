@@ -351,8 +351,9 @@ group for the people named, whether they write there or in their direct chat.
   view-once or one that could not be decrypted. Reactions, poll votes, calls,
   group events and edits or deletions of earlier messages do not. The decision
   uses sender, chat, type and time, never the text.
-- In a direct chat a message from the account owner cancels it too, including
-  another scheduled message that goes out first. In a group it does not.
+- In a direct chat a message from the account owner cancels it too, except one
+  that was itself scheduled, so several follow-ups to the same person can be
+  queued. In a group the owner's messages never count.
 - The entry becomes `canceled` with who wrote, where and when, and is announced
   like a failure. Nothing re-arms it.
 - When it is due, the bridge must be sure it has every message: connected, link

@@ -24,7 +24,7 @@ async function setup(context) {
   context.after(() => fs.rm(directory, { recursive: true, force: true }))
   const filename = path.join(directory, 'scheduled-conditional.json')
   const state = {
-    filename, time: START, messages: [], chats: {}, alerts: [], sends: [],
+    filename, time: START, messages: [], chats: {}, alerts: [], sends: [], scheduledIds: new Set(),
     link: { connected: true, healthy: true, ingestionHealthy: true, settled: true },
     aliases: { [ANA]: [ANA, ANA_PHONE], [ANA_PHONE]: [ANA, ANA_PHONE], [BETO]: [BETO, BETO_PHONE], [BETO_PHONE]: [BETO, BETO_PHONE] },
     groups: { [GROUP]: { id: GROUP, subject: 'Equipo', participants: [{ id: ANA }, { id: BETO, phoneNumber: BETO_PHONE }, { id: '880000000001@lid' }] } },
@@ -37,6 +37,7 @@ async function setup(context) {
     queue, now, logger,
     mirror: () => ({ messages: state.messages, chats: state.chats }),
     link: () => state.link,
+    isScheduledSend: (messageId) => state.scheduledIds.has(messageId),
     retainedSince: (_messages, at) => at - 7 * 86400,
     aliasesOf: async (jid) => state.aliases[jid] || [jid],
     groupOf: async (jid) => state.groups[jid] || null,
@@ -99,6 +100,25 @@ test('an answer cancels it right away, with the evidence and one alert', async (
   await state.tick()
   assert.deepEqual([state.sends.length, state.alerts.length], [0, 1])
   assert.match(describeScheduledMessage(entry, { timeZone: 'America/Montevideo' }), /Cancelado porque: escribió Ana en el chat directo/)
+})
+
+test('two follow-ups to the same person: the first does not cancel the second, an answer does', async (context) => {
+  const state = await setup(context)
+  const first = await state.add()
+  const second = await state.add({ at: '2026-08-01T18:00:00-03:00' })
+  const third = await state.add({ at: '2026-08-01T20:00:00-03:00' })
+  // WhatsApp echoes the sent message before the queue knows its ID.
+  state.onSend = () => { state.scheduledIds.add(state.receive({ fromMe: true }).id) }
+  state.time = Date.parse('2026-08-01T14:00:05-03:00')
+  await state.tick()
+  await state.tick()
+  state.time = Date.parse('2026-08-01T18:00:05-03:00')
+  await state.tick()
+  assert.deepEqual(state.sends.map(([id]) => id), [first.id, second.id])
+  state.receive()
+  await state.tick()
+  assert.equal((await state.queue.get(third.id)).cancelReason.code, 'replied')
+  assert.equal(state.alerts.length, 1)
 })
 
 test('an answer that lands between the claim and the send still cancels it', async (context) => {

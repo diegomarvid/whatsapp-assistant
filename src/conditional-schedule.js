@@ -10,11 +10,12 @@ const PERSON_JID = /^[^@\s]+@(s\.whatsapp\.net|lid)$/
 //   queue      ScheduledMessages over the file kept for conditional entries
 //   mirror()   { messages, chats } currently in memory
 //   link()     { connected, healthy, ingestionHealthy, settled }
+//   isScheduledSend(messageId)  whether an own message left from a schedule queue
 //   retainedSince(messages, now)  oldest time the mirror still keeps
 //   aliasesOf(jid), groupOf(jid), selfJids()
 export class ConditionalSchedule {
-  constructor({ queue, mirror, link, retainedSince, aliasesOf, groupOf, selfJids, resolveJid, logger, now = () => Date.now() }) {
-    Object.assign(this, { queue, mirror, link, retainedSince, aliasesOf, groupOf, selfJids, resolveJid, logger, now })
+  constructor({ queue, mirror, link, isScheduledSend, retainedSince, aliasesOf, groupOf, selfJids, resolveJid, logger, now = () => Date.now() }) {
+    Object.assign(this, { queue, mirror, link, isScheduledSend, retainedSince, aliasesOf, groupOf, selfJids, resolveJid, logger, now })
     this.ready = new Map()
   }
 
@@ -82,6 +83,10 @@ export class ConditionalSchedule {
     }
   }
 
+  evaluate(condition, jid = null) {
+    return evaluateCondition(condition, { ...this.mirror(), link: this.link(), isScheduledSend: this.isScheduledSend, jid })
+  }
+
   // One pass over the pending entries: cancels the answered ones (returned, to
   // be alerted) and remembers which are free to go out on this tick.
   async review() {
@@ -91,7 +96,7 @@ export class ConditionalSchedule {
       if (entry.status !== 'scheduled') continue
       try {
         const condition = await refreshIdentities(entry.condition, this.aliasesOf)
-        const verdict = evaluateCondition(condition, { ...this.mirror(), link: this.link() })
+        const verdict = this.evaluate(condition)
         if (verdict.state === 'replied') canceled.push(await this.queue.cancelAnswered(entry.id, verdict.reason))
         else if (verdict.state === 'waiting') await this.queue.keepWaiting(entry.id, verdict.reason)
         else {
@@ -117,7 +122,7 @@ export class ConditionalSchedule {
       },
       // Last look, synchronous: nothing can arrive between this and the send.
       confirm: (entry, jid) => {
-        const verdict = evaluateCondition(this.ready.get(entry.id), { ...this.mirror(), link: this.link(), jid })
+        const verdict = this.evaluate(this.ready.get(entry.id), jid)
         this.ready.delete(entry.id)
         return verdict
       },
