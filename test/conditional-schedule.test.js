@@ -278,3 +278,52 @@ test('an entry that cannot be checked is not sent and does not stop the rest', a
   assert.deepEqual(state.sends.map(([id]) => id), [fine.id])
   assert.equal((await state.queue.get(broken.id)).status, 'scheduled')
 })
+
+test('canceling by hand while the queue is being reviewed is not reported as an answer', async (context) => {
+  const state = await setup(context)
+  const byHand = await state.add()
+  const answered = await state.add()
+  state.time += MINUTE
+  state.receive()
+  const aliasesOf = state.schedule.aliasesOf
+  let canceling
+  state.schedule.aliasesOf = async (jid) => {
+    canceling ||= state.queue.cancel(byHand.id)
+    await canceling
+    return aliasesOf(jid)
+  }
+  await state.tick()
+  assert.deepEqual(state.alerts.map((entry) => entry.id), [answered.id])
+})
+
+test('a link lost while the group is being looked up schedules nothing', async (context) => {
+  const state = await setup(context)
+  const groupOf = state.schedule.groupOf
+  state.schedule.groupOf = async (jid) => { state.link.connected = false; return groupOf(jid) }
+  await rejects(state.addGroup(), 'not_covered')
+  assert.equal((await state.queue.list()).length, 0)
+})
+
+test('aliases are looked up only for the watched people, and only while connected', async (context) => {
+  const state = await setup(context)
+  const asked = new Set()
+  const aliasesOf = state.schedule.aliasesOf
+  state.schedule.aliasesOf = async (jid) => { asked.add(jid); return aliasesOf(jid) }
+  await state.addGroup()
+  assert.equal(asked.has(BETO) || asked.has(BETO_PHONE), false)
+  asked.clear()
+  state.link.connected = false
+  await state.tick()
+  assert.equal(asked.size, 0)
+})
+
+test('a claimed message goes back to the queue even if the clock moved behind its time', async (context) => {
+  const state = await setup(context)
+  const { id, dueAt } = await state.add()
+  state.time = Date.parse(dueAt)
+  assert.equal((await state.queue.claimDue()).id, id)
+  state.time -= 1000
+  await state.queue.keepWaiting(id, 'disconnected')
+  const [entry] = await state.queue.list()
+  assert.deepEqual([entry.status, entry.attempts, entry.waitReason], ['scheduled', 0, null])
+})

@@ -24,8 +24,7 @@ export class ConditionalSchedule {
       throw new ConditionError('invalid_condition', 'The condition must be { type: "no_reply", from: [{ jid, label }] }.')
     }
     if (typeof target !== 'string' || typeof jid !== 'string' || typeof text !== 'string') throw new ConditionError('invalid_message', 'A recipient and non-empty message are required.')
-    const problem = linkProblem(this.link())
-    if (problem) throw new ConditionError('not_covered', `No programé nada: ahora no puedo saber si ya te escribieron (${waitReasonText(problem)}). Probá de nuevo en un rato.`)
+    this.requireLink()
 
     const self = mergeJids(...await Promise.all(this.selfJids().map((own) => this.aliasesOf(own))))
     const watched = jid.endsWith('@g.us')
@@ -34,6 +33,7 @@ export class ConditionalSchedule {
 
     // From here to the baseline nothing is awaited: a message that arrives
     // while the queue is being written is newer than what was recorded.
+    this.requireLink()
     const createdAt = Math.floor(this.now() / 1000)
     const mirror = this.mirror()
     const retainedSince = this.retainedSince(mirror.messages, createdAt)
@@ -46,6 +46,11 @@ export class ConditionalSchedule {
       target, jid, alias, phone, originalJid, text, at,
       condition: { type: 'no_reply', createdAt, confirmedAt: createdAt, people: watched.people, chats },
     })
+  }
+
+  requireLink() {
+    const problem = linkProblem(this.link())
+    if (problem) throw new ConditionError('not_covered', `No programé nada: ahora no puedo saber si ya te escribieron (${waitReasonText(problem)}). Probá de nuevo en un rato.`)
   }
 
   async watchDirect({ jid, originalJid, target, from, self }) {
@@ -61,10 +66,9 @@ export class ConditionalSchedule {
     if (!from.length) throw new ConditionError('group_needs_people', 'En un grupo hay que nombrar a la persona: --if-no-reply-from <contacto>.')
     const group = await this.groupOf(jid)
     if (!group) throw new ConditionError('unknown_group', 'No encontré ese grupo en WhatsApp.')
-    const participants = await Promise.all((group.participants || []).map(async (participant) => {
-      const own = mergeJids([participant.id, participant.phoneNumber, participant.lid])
-      return mergeJids(own, ...await Promise.all(own.map((value) => this.aliasesOf(value))))
-    }))
+    // Only the named people are looked up: resolving an alias can be a request
+    // to WhatsApp, and a group can have hundreds of participants.
+    const participants = (group.participants || []).map((participant) => mergeJids([participant.id, participant.phoneNumber, participant.lid]))
     const people = []
     for (const { jid: personJid, label } of from) {
       const jids = mergeJids([personJid], await this.aliasesOf(personJid))
@@ -95,7 +99,8 @@ export class ConditionalSchedule {
     for (const entry of await this.queue.list()) {
       if (entry.status !== 'scheduled') continue
       try {
-        const condition = await refreshIdentities(entry.condition, this.aliasesOf)
+        // Without a connection no alias can be learned and nothing goes out.
+        const condition = this.link().connected ? await refreshIdentities(entry.condition, this.aliasesOf) : entry.condition
         const verdict = this.evaluate(condition)
         if (verdict.state === 'replied') canceled.push(await this.queue.cancelAnswered(entry.id, verdict.reason))
         else if (verdict.state === 'waiting') await this.queue.keepWaiting(entry.id, verdict.reason)
@@ -107,7 +112,8 @@ export class ConditionalSchedule {
         this.logger.error({ err: error, scheduledMessageId: entry.id }, 'Could not check a conditional scheduled message; it was not sent')
       }
     }
-    return canceled.filter((entry) => entry.status === 'canceled')
+    // Without a reason it was canceled by hand while this pass was running.
+    return canceled.filter((entry) => entry.status === 'canceled' && entry.cancelReason)
   }
 
   // Options for dispatchScheduledMessages.

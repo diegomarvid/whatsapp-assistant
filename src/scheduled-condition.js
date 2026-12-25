@@ -8,8 +8,8 @@ import { jidNormalizedUser } from 'baileys'
 // was scheduled, so only something newer counts, and up to which point the
 // local mirror is known to be complete (`coveredThrough`).
 
-// What a person can send. Reactions, key distribution, protocol and group
-// events are not messages and never count as an answer.
+// What a person or a business account can send. Reactions, key distribution,
+// protocol and group events are not messages and never count as an answer.
 const USER_MESSAGE_TYPES = new Set([
   'conversation', 'extendedTextMessage', 'imageMessage', 'videoMessage', 'ptvMessage',
   'audioMessage', 'documentMessage', 'documentWithCaptionMessage', 'stickerMessage',
@@ -18,8 +18,12 @@ const USER_MESSAGE_TYPES = new Set([
   'pollCreationMessage', 'pollCreationMessageV2', 'pollCreationMessageV3',
   'pollCreationMessageV4', 'pollCreationMessageV5', 'eventMessage', 'groupInviteMessage',
   'productMessage', 'orderMessage', 'sendPaymentMessage', 'requestPaymentMessage',
-  'commentMessage', 'encCommentMessage', 'buttonsResponseMessage', 'listResponseMessage',
-  'templateButtonReplyMessage', 'interactiveResponseMessage',
+  'commentMessage', 'encCommentMessage', 'questionMessage', 'questionReplyMessage',
+  'questionResponseMessage', 'invoiceMessage', 'paymentInviteMessage',
+  'buttonsMessage', 'buttonsResponseMessage', 'listMessage', 'listResponseMessage',
+  'templateMessage', 'templateButtonReplyMessage', 'highlyStructuredMessage',
+  'interactiveMessage', 'interactiveResponseMessage', 'richResponseMessage',
+  'scheduledCallCreationMessage',
   'viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension',
 ])
 
@@ -74,11 +78,13 @@ export function chatBaseline({ jids, createdAt, retainedSince, ...mirror }) {
   }
 }
 
+// Times have one-second resolution, so an automatic reply can share the second
+// of the baseline. `knownIds` holds everything that was there in that second.
 function isNew(message, chat, condition) {
   if (chat.knownIds.includes(message.id)) return false
   const at = seconds(message.timestamp)
-  return at > chat.lastKnownTimestamp
-    || (message.source === 'live' && seconds(message.capturedAt) > condition.createdAt && at >= chat.lastKnownTimestamp - LIVE_ORDER_TOLERANCE_SECONDS)
+  return at >= chat.lastKnownTimestamp
+    || (message.source === 'live' && seconds(message.capturedAt) >= condition.createdAt && at >= chat.lastKnownTimestamp - LIVE_ORDER_TOLERANCE_SECONDS)
 }
 
 function answerIn(chat, condition, mirror, isScheduledSend) {
@@ -150,12 +156,11 @@ export function evaluateCondition(condition, { messages, chats, link, jid = null
   return { state: 'clear', coveredThrough }
 }
 
-// A person or chat can gain its other identity (phone or LID) at any time.
+// A person can gain their other identity (phone or LID) at any time, and with
+// it their direct chat.
 export async function refreshIdentities(condition, aliasesOf) {
-  const expand = async (jids) => mergeJids(jids, ...await Promise.all(jids.map((jid) => aliasesOf(jid))))
-  return {
-    ...condition,
-    people: await Promise.all(condition.people.map(async (person) => ({ ...person, jids: await expand(person.jids) }))),
-    chats: await Promise.all(condition.chats.map(async (chat) => (chat.kind === 'group' ? chat : { ...chat, jids: await expand(chat.jids) }))),
-  }
+  const people = await Promise.all(condition.people.map(async (person) => ({
+    ...person, jids: mergeJids(person.jids, ...await Promise.all(person.jids.map((jid) => aliasesOf(jid)))),
+  })))
+  return { ...condition, people, chats: condition.chats.map((chat) => (chat.kind === 'group' ? chat : { ...chat, jids: people[chat.person].jids })) }
 }

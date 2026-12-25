@@ -388,8 +388,10 @@ export class ScheduledMessages {
     return this.mutate(async (queue) => {
       const message = queue.messages.find((entry) => entry.id === id)
       const due = message && new Date(message.dueAt).valueOf() <= this.now()
-      if (!due || !['scheduled', 'sending'].includes(message.status) || (message.status === 'scheduled' && message.waitReason === waitReason)) return { value: message ? structuredClone(message) : null, save: false }
-      unclaim(message, { status: 'scheduled', waitReason })
+      // A claimed entry always goes back, even if the clock moved behind dueAt.
+      const applies = message?.status === 'sending' || (message?.status === 'scheduled' && due && message.waitReason !== waitReason)
+      if (!applies) return { value: message ? structuredClone(message) : null, save: false }
+      unclaim(message, { status: 'scheduled', waitReason: due ? waitReason : null })
       return { value: structuredClone(message) }
     })
   }

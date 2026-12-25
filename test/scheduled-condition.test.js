@@ -34,7 +34,7 @@ function group() {
 const evaluate = (condition, messages, extra = {}) => evaluateCondition(condition, { messages, chats: {}, link: goodLink, ...extra })
 
 test('any message from the person cancels, whatever its type', () => {
-  for (const type of ['conversation', 'extendedTextMessage', 'audioMessage', 'imageMessage', 'videoMessage', 'stickerMessage', 'documentMessage', 'locationMessage', 'pollCreationMessageV3', 'viewOnceMessageV2']) {
+  for (const type of ['conversation', 'extendedTextMessage', 'audioMessage', 'imageMessage', 'videoMessage', 'stickerMessage', 'documentMessage', 'locationMessage', 'pollCreationMessageV3', 'viewOnceMessageV2', 'templateMessage', 'buttonsMessage', 'listMessage', 'interactiveMessage']) {
     assert.equal(evaluate(direct(), [message({ type })]).state, 'replied', type)
   }
   assert.equal(evaluate(direct(), [message({ type: 'unknown', undecrypted: true })]).state, 'replied')
@@ -73,6 +73,15 @@ test('a message that was on its way when it was scheduled does cancel', () => {
 test('a live message whose server time is slightly behind the newest known one still counts', () => {
   const sameSecond = message({ timestamp: CREATED - 500, capturedAt: CREATED + 10 })
   assert.equal(evaluate(direct(), [sameSecond]).state, 'replied')
+})
+
+test('an automatic reply in the same second as the baseline cancels', () => {
+  const own = message({ fromMe: true, timestamp: CREATED, capturedAt: CREATED })
+  for (const known of [[own], []]) {
+    const baseline = chatBaseline({ jids: [LID, PHONE], createdAt: CREATED, retainedSince: 0, messages: known, chats: {} })
+    assert.equal(evaluate(direct(baseline), known).state, 'clear')
+    assert.equal(evaluate(direct(baseline), [...known, message({ timestamp: CREATED, capturedAt: CREATED })]).state, 'replied')
+  }
 })
 
 test('writing in the direct chat oneself cancels too; in a group it does not', () => {
