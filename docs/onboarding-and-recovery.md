@@ -206,6 +206,8 @@ wa images contacto
 wa image contacto <message-id>
 wa send contacto "Mensaje explícitamente pedido por el usuario"
 wa schedule add --at 2026-08-03T21:00:00-03:00 contacto "Mensaje explícitamente pedido por el usuario"
+wa schedule add --at 2026-08-03T10:00:00-03:00 --if-no-reply contacto "Seguimiento: se cancela si escribe antes"
+wa schedule add --at 2026-08-03T10:00:00-03:00 --if-no-reply-from persona grupo "Lo mismo, en un grupo"
 wa schedule list                  # cola activa: pendientes, uncertain o failed
 wa schedule list --all            # suma enviados, cancelados y vencidos
 wa schedule show <id>
@@ -340,6 +342,33 @@ show <id>` for one entry. `wa schedule cancel <id>` cancels entries that have
 not started handoff; it refuses to claim success while an entry is actually
 being delivered.
 
+By default a scheduled message always goes out (a birthday, a notice). For a
+follow-up, `--if-no-reply` cancels it when the other person of a direct chat
+writes first, and `--if-no-reply-from <person>` (repeatable) does the same in a
+group for the people named, whether they write there or in their direct chat.
+
+- Any message sent after scheduling counts: text, audio, photo, sticker, a
+  view-once or one that could not be decrypted. Reactions, poll votes, calls,
+  group events and edits or deletions of earlier messages do not. The decision
+  uses sender, chat, type and time, never the text.
+- In a direct chat a message from the account owner cancels it too, except one
+  that was itself scheduled, so several follow-ups to the same person can be
+  queued. In a group the owner's messages never count.
+- The entry becomes `canceled` with who wrote, where and when, and is announced
+  like a failure. Nothing re-arms it.
+- When it is due, the bridge must be sure it has every message: connected, link
+  healthy, offline queue finished and each watched chat complete. Otherwise the
+  entry shows `waiting` with the reason, uses no attempt and holds nobody else
+  back; after one hour it becomes `expired` and is announced.
+- Scheduling one needs the running bridge, connected and up to date, because
+  only it knows what each chat contained at that moment. A bridge older than
+  0.14 is reported as such and nothing is scheduled: run `wa daemon restart`.
+
+These entries live in their own file (`data/scheduled-conditional.json`), so an
+older bridge can never send one without checking its condition. If that file is
+damaged, only conditional messages are disabled. In `wa schedule add` an unknown
+`--option` is an error and schedules nothing; `--` ends the options.
+
 The queue has an exclusive local lock between the CLI and bridge. On delivery,
 the bridge resolves the recipient again: an alias is looked up again, a phone
 JID is resolved to the current WhatsApp LID, and a LID or group is used as is.
@@ -362,14 +391,15 @@ bridge verified at least one recipient device. `wa schedule list --all` shows
 the identity actually used, the number of devices, the server ack and the
 receipts. Entries sent before 0.12.2 show `sent (unconfirmed)`.
 
-Every `failed`, `uncertain` or `expired` scheduled message is announced. By
-default macOS shows a local notification. The same channel announces a link
-that stopped delivering and its recovery (see “Connected, but WhatsApp never
-finishes the offline queue”). `wa schedule alerts set
-/absolute/command [args...]` configures an explicit channel instead (for
-example, a script that forwards to Telegram): it receives a one-line summary as
-its last argument and a JSON payload on stdin, never the message text.
-`wa schedule alerts test` exercises the channel without touching WhatsApp.
+Every `failed`, `uncertain` or `expired` scheduled message, and every one
+canceled because someone wrote first, is announced. By default macOS shows a
+local notification. The same channel announces a link that stopped delivering
+and its recovery (see “Connected, but WhatsApp never finishes the offline
+queue”). `wa schedule alerts set /absolute/command [args...]` configures an
+explicit channel instead (for example, a script that forwards to Telegram): it
+receives a one-line summary as its last argument and a JSON payload on stdin,
+never the message text. `wa schedule alerts test` exercises the channel without
+touching WhatsApp.
 
 All explicit outbound operations (`send`, `reply`, `send-file` and media sends),
 as well as scheduled and automation sends, go through the same verified path:

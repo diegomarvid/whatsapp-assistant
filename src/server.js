@@ -10,6 +10,7 @@ import makeWASocket, {
   downloadMediaMessage,
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
+  generateMessageIDV2,
   getKeyAuthor,
   jidNormalizedUser,
   makeCacheableSignalKeyStore,
@@ -31,6 +32,7 @@ import { contactPhotoUnavailableMessage, fetchContactPhoto, validateContactPhoto
 import { quotedReplyEnvelope } from './quoted-reply.js'
 import { searchAllMatches } from './search-scope.js'
 import { coverageForChat } from './chat-coverage.js'
+import { ConditionalSchedule } from './conditional-schedule.js'
 import { loadHistoryPolicy } from './history-policy.js'
 import { MirrorStore, messageKey } from './mirror-store.js'
 import { processEventBatch } from './event-batch.js'
@@ -76,6 +78,9 @@ const videoEnvelopeDir = path.join(dataDir, 'video-envelopes')
 const downloadedVideoDir = path.join(dataDir, 'videos')
 const stickerEnvelopeDir = path.join(dataDir, 'sticker-envelopes')
 const scheduledMessagesPath = path.join(dataDir, 'scheduled-messages.json')
+// Apart from the queue above on purpose: an older bridge does not know about
+// conditions and would send these entries unconditionally.
+const conditionalMessagesPath = path.join(dataDir, 'scheduled-conditional.json')
 const aliasesPath = path.join(dataDir, 'aliases.json')
 const deliveryAlerts = new DeliveryAlerts(path.join(dataDir, 'delivery-alerts.json'))
 const promptAutomationsPath = path.join(dataDir, 'prompt-automations.json')
@@ -107,9 +112,20 @@ let outboundSender = null
 let outboundRetryStore = null
 let scheduledMessages = null
 let scheduledDispatchRunning = false
-// WhatsApp IDs of sent scheduled messages, so a delivery/read receipt can be
-// recorded on the queue entry without reading the queue for every receipt.
-const scheduledSentIds = new Set()
+// WhatsApp IDs of sent scheduled messages and the queue each one belongs to, so
+// a delivery/read receipt can be recorded on its entry without reading the
+// queues for every receipt.
+const scheduledSentIds = new Map()
+// IDs reserved for scheduled messages about to be sent: WhatsApp can echo one
+// before its queue entry says it was sent.
+const scheduledReservedIds = new Set()
+let conditionalSchedule = null
+let conditionalDispatchRunning = false
+// Event batches Baileys already handed over that are still being ingested.
+let eventBatchesInFlight = 0
+// After WhatsApp says the offline queue is flushed, its last messages can
+// still be on their way through decryption.
+const INBOUND_SETTLE_SECONDS = 30
 let promptAutomations = null
 let automationWorker = null
 let promptAutomationDisabledReason = null
@@ -346,6 +362,13 @@ function retainPollSecret(raw, message) {
   if (!message?.poll) return
   const secret = raw?.messageContextInfo?.messageSecret || raw?.message?.messageContextInfo?.messageSecret
   if (secret) mirrorStore?.savePollSecret({ jid: message.jid, id: message.id, timestamp: message.timestamp, secret })
+}
+
+// A group lists people by phone or LID; the name may be known under the other.
+function participantName({ id, phoneNumber, lid }) {
+  return [id, phoneNumber, lid].filter(Boolean)
+    .map((jid) => cache.contacts[jid]?.name || cache.chats[jid]?.name)
+    .find(Boolean) || null
 }
 
 function rememberIdentity(jid, name) {
@@ -818,38 +841,125 @@ async function resolveScheduledJid(message) {
   return recipient.phoneJid ? resolveCurrentJid(recipient.phoneJid) : recipient.jid
 }
 
+async function dispatchQueue(queue, options = {}) {
+  const result = await dispatchScheduledMessages({
+    queue,
+    canSend: () => connection === 'open' && Boolean(socket?.sendMessage),
+    resolveRecipient: resolveScheduledJid,
+    send: (message, jid) => sendIdempotently({
+      requestId: message.requestId,
+      send: () => {
+        const messageId = generateMessageIDV2(socket.user?.id)
+        scheduledReservedIds.add(messageId)
+        return deliver(jid, { text: message.text }, { messageId })
+      },
+    }),
+    notify: (message) => deliveryAlerts.notify(message),
+    logger,
+    ...options,
+  })
+  for (const message of result.sent) {
+    if (!message.messageId) continue
+    scheduledSentIds.set(message.messageId, queue)
+    // A receipt can arrive between the server ack and the queue update;
+    // carry over whatever the mirror already observed for this message.
+    const mirrored = findMessage(message.deliveredJid, message.messageId)
+    if (mirrored?.status) recordScheduledReceipt(message.messageId, mirrored.status, mirrored.statusAt)
+  }
+  return result
+}
+
 async function processScheduledMessages() {
   if (!scheduledMessages || scheduledDispatchRunning) return
   scheduledDispatchRunning = true
   try {
-    const result = await dispatchScheduledMessages({
-      queue: scheduledMessages,
-      canSend: () => connection === 'open' && Boolean(socket?.sendMessage),
-      resolveRecipient: resolveScheduledJid,
-      send: (message, jid) => sendIdempotently({
-        requestId: message.requestId,
-        send: () => deliver(jid, { text: message.text }),
-      }),
-      notify: (message) => deliveryAlerts.notify(message),
-      logger,
-    })
-    for (const message of result.sent) {
-      if (!message.messageId) continue
-      scheduledSentIds.add(message.messageId)
-      // A receipt can arrive between the server ack and the queue update;
-      // carry over whatever the mirror already observed for this message.
-      const mirrored = findMessage(message.deliveredJid, message.messageId)
-      if (mirrored?.status) recordScheduledReceipt(message.messageId, mirrored.status, mirrored.statusAt)
-    }
-    return result
+    return await dispatchQueue(scheduledMessages)
   } finally {
     scheduledDispatchRunning = false
   }
 }
 
+async function processConditionalMessages() {
+  if (!conditionalSchedule || conditionalDispatchRunning) return
+  conditionalDispatchRunning = true
+  try {
+    for (const message of await conditionalSchedule.review()) {
+      logger.info({ scheduledMessageId: message.id, code: message.cancelReason.code }, 'Canceled a conditional scheduled message: someone wrote first')
+      notifyConditional(message).catch((error) => logger.error({ err: error, scheduledMessageId: message.id }, 'Could not deliver a scheduled-message alert'))
+    }
+    return await dispatchQueue(conditionalSchedule.queue, { ...conditionalSchedule.gate(), notify: notifyConditional })
+  } finally {
+    conditionalDispatchRunning = false
+  }
+}
+
+// A conditional message that does not go out is only noticed through its
+// alert, so an alert that reached nobody stays visible in the entry.
+async function notifyConditional(message) {
+  let problem = null
+  try {
+    if (await deliveryAlerts.notify(message) === 'none') problem = 'no salió: no hay un canal de avisos configurado (wa schedule alerts set)'
+  } catch (error) {
+    logger.error({ err: error, scheduledMessageId: message.id }, 'Could not deliver a scheduled-message alert')
+    problem = `no salió: ${error.message}`
+  }
+  if (problem) await conditionalSchedule?.queue.recordAlertFailure(message.id, problem)
+}
+
+// What a condition needs to trust the mirror. Link health alone can be good
+// while the last messages are still inside Baileys or being ingested.
+function inboundLink() {
+  const flushedAt = Number(cache.sync.pendingNotificationsFlushedAt) || 0
+  return {
+    connected: connection === 'open' && Boolean(socket?.sendMessage),
+    healthy: currentLinkHealth().healthy,
+    ingestionHealthy: cache.sync.ingestionHealthy !== false,
+    settled: eventBatchesInFlight === 0 && !socket?.ev?.isBuffering?.() && nowSeconds() - flushedAt >= INBOUND_SETTLE_SECONDS,
+  }
+}
+
+// The oldest time the mirror still keeps: a chat whose newest message is older
+// than this was pruned, not missed.
+function mirrorRetainedSince(messages, now) {
+  const full = MAX_MESSAGES && messages.length >= MAX_MESSAGES
+  const oldest = full ? messages.reduce((earliest, message) => Math.min(earliest, Number(message.timestamp) || 0), Infinity) : 0
+  return Math.max(now - RETENTION_DAYS * 24 * 60 * 60, oldest)
+}
+
+async function recoverScheduledQueue(queue, notify) {
+  for (const message of await queue.recoverInterrupted((requestId) => outboundRetryStore.get(requestId))) {
+    logger.warn({ scheduledMessageId: message.id, status: message.status }, 'Recovered scheduled message after an interrupted bridge shutdown')
+    if (message.status === 'uncertain') notify(message).catch((error) => logger.error({ err: error, scheduledMessageId: message.id }, 'Could not deliver a scheduled-message alert'))
+  }
+  for (const messageId of await queue.sentMessageIds()) scheduledSentIds.set(messageId, queue)
+}
+
+// A damaged file disables conditional messages only; the bridge and the
+// ordinary queue keep working.
+async function startConditionalSchedule() {
+  conditionalSchedule = new ConditionalSchedule({
+    queue: new ScheduledMessages(conditionalMessagesPath),
+    mirror: () => ({ messages: cache.messages, chats: cache.chats }),
+    link: inboundLink,
+    isScheduledSend: (messageId) => scheduledReservedIds.has(messageId) || scheduledSentIds.has(messageId),
+    retainedSince: mirrorRetainedSince,
+    aliasesOf: chatAliases,
+    groupOf: async (jid) => (await socket.groupFetchAllParticipating())[jid] || null,
+    selfJids: () => [socket?.user?.id, socket?.user?.lid].filter(Boolean),
+    resolveJid: resolveScheduledJid,
+    logger,
+  })
+  try {
+    await recoverScheduledQueue(conditionalSchedule.queue, notifyConditional)
+  } catch (error) {
+    conditionalSchedule = null
+    logger.error({ err: error }, 'Conditional scheduled messages were disabled; the WhatsApp observer will continue normally')
+  }
+}
+
 function recordScheduledReceipt(messageId, status, at) {
-  if (!scheduledMessages || !scheduledSentIds.has(messageId)) return
-  scheduledMessages.recordReceipt(messageId, status, at)
+  if (!scheduledSentIds.has(messageId)) return
+  scheduledSentIds.get(messageId).recordReceipt(messageId, status, at)
     .catch((error) => logger.warn({ err: error, messageId }, 'Could not record a receipt for a scheduled message'))
 }
 
@@ -1390,12 +1500,17 @@ async function connect() {
 
   socket.ev.process(async (events) => {
     if (generation !== linkState.generation) return
-    await processEventBatch(events, handlers, async (event, error) => {
-      cache.sync.ingestionHealthy = false
-      cache.sync.lastIngestError = `${event}: ${error.message}`
-      await saveCache().catch(() => {})
-      logger.error({ err: error, event }, 'Could not process a WhatsApp event; the rest of the batch continues')
-    })
+    eventBatchesInFlight += 1
+    try {
+      await processEventBatch(events, handlers, async (event, error) => {
+        cache.sync.ingestionHealthy = false
+        cache.sync.lastIngestError = `${event}: ${error.message}`
+        await saveCache().catch(() => {})
+        logger.error({ err: error, event }, 'Could not process a WhatsApp event; the rest of the batch continues')
+      })
+    } finally {
+      eventBatchesInFlight -= 1
+    }
   })
 }
 
@@ -1444,12 +1559,8 @@ async function main() {
   outboundRetryStore = mirrorStore.createRetryCache('outbound-send', { ttlSeconds: 24 * 60 * 60 })
   outboundSender = new IdempotentSender({ store: outboundRetryStore })
   scheduledMessages = new ScheduledMessages(scheduledMessagesPath)
-  const recoveredScheduledMessages = await scheduledMessages.recoverInterrupted((requestId) => outboundRetryStore.get(requestId))
-  for (const message of recoveredScheduledMessages) {
-    logger.warn({ scheduledMessageId: message.id, status: message.status }, 'Recovered scheduled message after an interrupted bridge shutdown')
-    if (message.status === 'uncertain') deliveryAlerts.notify(message).catch((error) => logger.error({ err: error, scheduledMessageId: message.id }, 'Could not deliver a scheduled-message alert'))
-  }
-  for (const messageId of await scheduledMessages.sentMessageIds()) scheduledSentIds.add(messageId)
+  await recoverScheduledQueue(scheduledMessages, (message) => deliveryAlerts.notify(message))
+  await startConditionalSchedule()
   try {
     promptAutomations = new PromptAutomationRules(promptAutomationsPath)
     agentProfiles = new AgentProfiles(path.join(dataDir, 'agent-profiles.json'))
@@ -1486,6 +1597,7 @@ async function main() {
   }, 6 * 60 * 60 * 1000).unref()
   setInterval(() => {
     processScheduledMessages().catch((error) => logger.error({ err: error }, 'Could not process scheduled WhatsApp messages'))
+    processConditionalMessages().catch((error) => logger.error({ err: error }, 'Could not process conditional scheduled WhatsApp messages'))
   }, 15 * 1000).unref()
   setInterval(() => {
     processPromptAutomations().catch((error) => logger.error({ err: error }, 'Could not process prompt automations'))
@@ -1514,8 +1626,9 @@ async function main() {
     const isGroupPhoto = request.method === 'POST' && url.pathname === '/groups/photo'
     const isGroupMemberAddMode = request.method === 'POST' && url.pathname === '/groups/member-add-mode'
     const isContactPhoto = request.method === 'POST' && url.pathname === '/contacts/photo'
+    const isScheduledCreate = request.method === 'POST' && url.pathname === '/scheduled'
     const isBackfillWrite = ['POST', 'DELETE'].includes(request.method) && url.pathname === '/history/backfill'
-    if (request.method !== 'GET' && !isAudioDownload && !isImageDownload && !isDocumentDownload && !isVideoDownload && !isStickerDownload && !isMessageReaction && !isMessageSend && !isMessageEdit && !isMessageRevoke && !isMessageRead && !isDocumentSend && !isMediaSend && !isGroupCreate && !isGroupPhoto && !isGroupMemberAddMode && !isContactPhoto && !isAutomationWrite && !isBackfillWrite) return json(response, 405, { error: 'method_not_allowed' })
+    if (request.method !== 'GET' && !isAudioDownload && !isImageDownload && !isDocumentDownload && !isVideoDownload && !isStickerDownload && !isMessageReaction && !isMessageSend && !isMessageEdit && !isMessageRevoke && !isMessageRead && !isDocumentSend && !isMediaSend && !isGroupCreate && !isGroupPhoto && !isGroupMemberAddMode && !isContactPhoto && !isAutomationWrite && !isBackfillWrite && !isScheduledCreate) return json(response, 405, { error: 'method_not_allowed' })
     if (url.pathname === '/health') {
       // Canary for WhatsApp payload drift: a rising unknown-type share means
       // the provider changed message shapes without breaking any Baileys API.
@@ -1631,7 +1744,13 @@ async function main() {
               desc: group.desc || null,
               selfJid: socket.user?.id || null,
               memberAddMode: group.memberAddMode ? 'all_member_add' : 'admin_add',
-              participants: (group.participants || []).map((participant) => ({ jid: participant.id, admin: participant.admin || null })),
+              participants: (group.participants || []).map((participant) => ({
+                jid: participant.id,
+                admin: participant.admin || null,
+                phoneNumber: participant.phoneNumber || null,
+                lid: participant.lid || null,
+                name: participantName(participant),
+              })),
             },
           } : { groups: values.map((group) => ({
             jid: group.id,
@@ -1673,6 +1792,16 @@ async function main() {
         await socket.updateProfilePicture(valid.jid, image)
         json(response, 200, { updated: true, jid: valid.jid })
       }).catch((error) => json(response, 422, { error: 'group_photo_failed', message: error.message }))
+      return
+    }
+    if (isScheduledCreate) {
+      // Only the owner's CLI schedules. The CLI reads 404 and 405 as "this
+      // bridge is too old for conditions", so neither is used for anything else.
+      if (authorization.kind !== 'full') return capabilityForbidden(response)
+      if (!conditionalSchedule) return json(response, 503, { error: 'conditional_schedule_disabled', message: 'Los programados con condición están desactivados: no se pudo leer data/scheduled-conditional.json. Quedó sin cambios; revisalo y reiniciá el daemon.' })
+      requestBody(request)
+        .then(async (body) => json(response, 200, { message: await conditionalSchedule.create(body) }))
+        .catch((error) => json(response, error.code === 'not_covered' ? 409 : 422, { error: error.code || 'schedule_failed', message: error.message }))
       return
     }
     if (isContactPhoto) {

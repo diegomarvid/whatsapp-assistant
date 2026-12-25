@@ -8,7 +8,7 @@ import path from 'node:path'
 import qrcodeTerminal from 'qrcode-terminal'
 import QRCode from 'qrcode'
 import {
-  bridgePost, bridgeRequest, contactPhoto, createGroup, downloadAudio, downloadDocument, downloadImage, downloadSticker, downloadVideo,
+  bridgePost, bridgeRequest, contactPhoto, createConditionalMessage, createGroup, downloadAudio, downloadDocument, downloadImage, downloadSticker, downloadVideo,
   editMessage, markMessageRead, reactToMessage, readIdentities, request,
   requireFreshCoverage, resolveMessageSelector, revokeMessage,
   sendFile, sendMedia, sendMessage, setGroupMemberAddMode, setGroupPhoto, whatsappGroup, whatsappGroups,
@@ -33,7 +33,8 @@ import { withHumanDefaults, validateHumanPolicy, HUMAN_WAITING } from '../src/hu
 import { AutomationHuman, runHumanAdapter } from '../src/automation-human.js'
 import { formatPromptAutomation, PromptAutomationRules } from '../src/prompt-automation-rules.js'
 import { validateReviewPolicy, runReviewAdapter, withReviewDefaults } from '../src/review-adapter.js'
-import { describeScheduledMessage, formatScheduledMessage, ScheduledMessages } from '../src/scheduled-messages.js'
+import { parseScheduleAdd, participantByName, participantLabel } from '../src/schedule-cli.js'
+import { conditionLabel, describeScheduledMessage, formatScheduledMessage, scheduledMessageJson, ScheduledMessages, scheduledTimeLabel, watchedChatsLabel } from '../src/scheduled-messages.js'
 import { DeliveryAlerts } from '../src/delivery-alerts.js'
 import { parseSearchArguments, searchParameters } from '../src/search-cli.js'
 import { ensureRuntimeDirectories, fileExists } from '../src/state-dirs.js'
@@ -44,6 +45,8 @@ const npmInstallCommand = `npm install -g ${packageInfo.name}`
 const { dataDir, stateRoot } = paths
 const pendingOutboundRequests = new PendingOutboundRequests(path.join(dataDir, 'pending-outbound-requests.json'))
 const scheduledMessages = new ScheduledMessages(path.join(dataDir, 'scheduled-messages.json'))
+// Entries that depend on nobody writing first; only the bridge creates them.
+const conditionalMessages = new ScheduledMessages(path.join(dataDir, 'scheduled-conditional.json'))
 const deliveryAlerts = new DeliveryAlerts(path.join(dataDir, 'delivery-alerts.json'))
 const promptAutomations = new PromptAutomationRules(path.join(dataDir, 'prompt-automations.json'))
 const agentProfiles = new AgentProfiles(path.join(dataDir, 'agent-profiles.json'))
@@ -161,8 +164,10 @@ Comandos:
   wa react <alias or phone> <message-id|latest|latest-incoming> <emoji>
   wa send <alias or phone> <message> [--mention <contacto> ...]
   wa schedule add --at <ISO-with-timezone> <alias or phone> <message>
-  wa schedule list [--all]
-  wa schedule show <id>
+  wa schedule add --at <ISO-with-timezone> --if-no-reply <alias or phone> <message>
+  wa schedule add --at <ISO-with-timezone> --if-no-reply-from <person> [--if-no-reply-from <person>] <group> <message>
+  wa schedule list [--all] [--json]
+  wa schedule show <id> [--json]
   wa schedule cancel <id>
   wa schedule alerts [show|set <abs-exe> [args...]|clear|test]
   wa automation prompt add <nombre> --from <contacto> --to <contacto> --profile <perfil> [--from-me|--any] [--debounce <segundos>] --yes
@@ -206,6 +211,12 @@ Elegí el comando según la situación:
 
   “El tema apareció a las 10:44; dame todo de 09:00 a 11:00.”
     wa review tomi --date 2026-09-02 --start 09:00 --end 11:00 --json
+
+  “El 4 de enero deseale feliz cumpleaños.” (sale siempre)
+    wa schedule add --at 2027-01-04T10:00:00-03:00 ana "¡Feliz cumple!"
+
+  “Si para el lunes no me contestó, recordáselo.” (se cancela si escribe antes)
+    wa schedule add --at 2027-01-04T10:00:00-03:00 --if-no-reply ana "¿Pudiste verlo?"
 
   “¿En qué chat se habló de Oracle esta semana?”
     wa search-all "Oracle" --since 7d --ids
@@ -254,7 +265,7 @@ Identidad y descubrimiento:
   wa find <nombre>                  — Resolver alias, WhatsApp, LID y Contactos antes de leer.
   wa recent [limit]                 — Ver chats directos con actividad reciente.
   wa groups list|find|inspect|add   — Descubrir y confirmar grupos sin adivinarlos.
-  wa groups participants <jid>      — Ver participantes antes de mencionar a alguien.
+  wa groups participants <jid>      — Ver participantes, con su nombre si se conoce, antes de mencionar a alguien.
   wa contacts photo <contacto>      — Bajar su foto de perfil (si su privacidad la deja ver) e imprimir el path.
 
 Lectura y búsqueda:
@@ -299,7 +310,7 @@ Acciones; requieren pedido explícito:
   wa groups photo <jid> <imagen>    — Poner la foto de un grupo donde sos admin.
 
 Trabajo futuro y automatización:
-  wa schedule add|list|show|cancel|alerts  — Gestionar textos programados explícitamente y el canal de avisos (fallas de envío y conexión que deja de recibir).
+  wa schedule add|list|show|cancel|alerts  — Gestionar textos programados explícitamente, con --if-no-reply los que se cancelan si la persona escribe antes, y el canal de avisos (fallas de envío y conexión que deja de recibir).
   wa agents providers|profile ...  — Configurar el proveedor que ejecutará un prompt.
   wa agents doctor|validate         — Diagnosticar gratis o validar explícitamente con consumo.
   wa automation prompt ...         — Crear o administrar una regla guiada por prompt.
@@ -340,7 +351,20 @@ Usá latest-incoming si sólo necesitás el último mensaje. Usá search-all si 
 Matching: palabras o frases completas, sin distinguir mayúsculas ni acentos. No infiere plurales ni sinónimos; pasá variantes explícitas. El CLI reúne evidencia factual y no interpreta intención ni valida afirmaciones técnicas.`,
     setup: `Instalación nueva:\n  macOS:\n    brew tap diegomarvid/tap && brew install whatsapp-assistant\n    wa setup                       # pregunta 7 días o retención extendida\n\n  Linux / VPS (requiere systemd):\n    # Si falta Node 22+, instalarlo como el usuario final (sin sudo):\n    curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash\n    . "$HOME/.nvm/nvm.sh" && nvm install 22\n    node --version                 # debe mostrar v22 o superior\n    ${npmInstallCommand}\n    wa setup                       # pregunta retención e imprime el QR en SSH\n    sudo loginctl enable-linger "$USER"  # una vez, para sobrevivir logout/reboot\n    wa doctor\n\nRetención: 7 días es el default privado. Elegir más días activa el pedido de full-history de Baileys con perfil desktop y conserva esa ventana localmente. WhatsApp decide cuánto historial entrega; una petición grande puede tardar, consumir disco o fallar durante el vínculo. Si ocurre, volver a 7 días con \`wa history-policy set 7\`, reiniciar el daemon y no borrar auth.\n\nEscanear el QR que el comando abre (macOS) o imprime en la terminal (SSH) desde WhatsApp móvil: Ajustes → Dispositivos vinculados → Vincular un dispositivo. Verificar con wa status hasta ver connection = open.\n\nNo ejecutar wa con sudo: el servicio y el estado privado pertenecen al usuario que vincula WhatsApp. No hace falta navegador. El bridge es un cliente vinculado de WhatsApp y conserva la sesión localmente.`,
     messages: `Lectura segura:\n  wa find "Nombre"\n  wa latest-incoming contacto --ids\n  wa history contacto 20 --ids\n  wa review contacto --date today --from incoming --any IP IPs dinámica dinámicas estática estáticas --context 4 --ids\n  wa review contacto --date 2026-09-02 --start 09:00 --end 11:00 --ids\n  wa coverage contacto\n  wa delivery contacto <id>             # estado agregado de un chat directo\n  wa receipts grupo <id>                # receipts individuales reportados por WhatsApp\n  wa unread-by grupo <id>               # participantes sin read receipt reportado\n  wa reactions contacto-o-grupo <id>    # reacciones actuales al mensaje\n  wa links contacto                     # URLs literales recientes, con ID y cobertura\n  wa polls contacto / wa poll contacto <id>\n  wa calls contacto\n  wa group-events grupo\n\nreview arma un paquete factual de una conversación: resuelve el LID actual, exige cobertura fresh, acota por fecha en America/Montevideo, busca palabras o frases completas ignorando mayúsculas y acentos, y agrega contexto sin duplicarlo. Cada match incluye su fecha y hora local. Después de descubrir cuándo se habló de un tema, repetí el comando sin términos y con --date, --start y --end para leer absolutamente todos los mensajes de ese tramo horario. --from incoming limita las coincidencias a lo que mandó el contacto, pero conserva ambos lados del diálogo como contexto; --from me hace lo inverso. --any acepta cualquier término; --all exige que todos aparezcan en el mismo mensaje. Las palabras se comparan completas: si importan singular y plural, indicá ambas variantes. --json conserva identidad, cobertura, ventana local, coincidencias con texto exacto y hora local, timeline y media cercana. Sin términos devuelve toda la ventana elegida; el default es hoy.\n\nEnvíos explícitos (send, reply y adjuntos): si la respuesta se pierde, repetir exactamente el comando recupera la confirmación original sin mandar un duplicado. Si informa que el envío anterior sigue sin confirmar, no reintentar a ciegas: verificar primero el chat o destinatario.\n\nlinks extrae únicamente URLs http(s) literales; no abre, resume ni clasifica sitios. La IA que invoca el CLI puede abrir cada URL con su herramienta web. latest incluye mensajes propios; latest-incoming sólo los recibidos. Para chats directos el CLI resuelve PN → LID actual antes de consultar. La ausencia de read receipt nunca se interpreta como que una persona no leyó el mensaje. Los mensajes view-once no se exponen ni se descargan.`,
-    schedule: `Mensajes programados:\n  wa schedule add --at 2026-08-03T21:00:00-03:00 sister "Traeme la computadora a Punta del Este"\n  wa schedule list                 # sólo pendientes/atención requerida\n  wa schedule list --all           # también enviados, cancelados y vencidos\n  wa schedule show <id>             # destino usado, ack del servidor, entregado/leído\n  wa schedule cancel <id>\n  wa schedule alerts               # cómo se avisa una falla\n  wa schedule alerts set /ruta/absoluta/comando [args...]\n  wa schedule alerts test          # prueba el aviso sin tocar WhatsApp\n\nLa cola queda privada e imprime la hora local junto a su timezone y offset (por ejemplo, America/Montevideo, UTC-03:00). El bridge re-resuelve el destinatario al enviar: un alias se vuelve a buscar, un número pasa a su LID actual y un LID o grupo se usa tal cual (nunca se reinterpreta como número). Sólo cuenta como sent lo que WhatsApp confirmó con su ack de servidor, después de verificar que el destinatario tiene al menos un dispositivo; si un LID no tiene dispositivos se prueba su número equivalente. Si no salió nada, reintenta hasta 3 veces dentro de la hora y después queda failed con el motivo; si WhatsApp lo rechaza queda failed; ante un resultado ambiguo no reintenta y queda uncertain. Cada failed, uncertain o expired se avisa (comando configurado o notificación de macOS). El mismo canal avisa una vez cuando la conexión queda abierta pero sin recibir mensajes (cola offline sin terminar o cortes por acks pendientes) y otra cuando se recupera. list y show muestran delivered/read cuando llega el receipt. Un mensaje que no pudo salir dentro de una hora queda expired, no se envía tarde.`,
+    schedule: `Mensajes programados:\n  wa schedule add --at 2026-08-03T21:00:00-03:00 sister "Traeme la computadora a Punta del Este"\n  wa schedule add --at 2026-08-03T10:00:00-03:00 --if-no-reply ana "¿Pudiste verlo?"\n  wa schedule add --at 2026-08-03T10:00:00-03:00 --if-no-reply-from ana equipo "Ana, ¿alguna novedad?"\n  wa schedule list                 # sólo pendientes/atención requerida\n  wa schedule list --all           # también enviados, cancelados y vencidos\n  wa schedule show <id>             # destino usado, ack del servidor, entregado/leído\n  wa schedule cancel <id>\n  wa schedule alerts               # cómo se avisa una falla\n  wa schedule alerts set /ruta/absoluta/comando [args...]\n  wa schedule alerts test          # prueba el aviso sin tocar WhatsApp\n\nLa cola queda privada e imprime la hora local junto a su timezone y offset (por ejemplo, America/Montevideo, UTC-03:00). El bridge re-resuelve el destinatario al enviar: un alias se vuelve a buscar, un número pasa a su LID actual y un LID o grupo se usa tal cual (nunca se reinterpreta como número). Sólo cuenta como sent lo que WhatsApp confirmó con su ack de servidor, después de verificar que el destinatario tiene al menos un dispositivo; si un LID no tiene dispositivos se prueba su número equivalente. Si no salió nada, reintenta hasta 3 veces dentro de la hora y después queda failed con el motivo; si WhatsApp lo rechaza queda failed; ante un resultado ambiguo no reintenta y queda uncertain. Cada failed, uncertain o expired se avisa (comando configurado o notificación de macOS). El mismo canal avisa una vez cuando la conexión queda abierta pero sin recibir mensajes (cola offline sin terminar o cortes por acks pendientes) y otra cuando se recupera. list y show muestran delivered/read cuando llega el receipt. Un mensaje que no pudo salir dentro de una hora queda expired, no se envía tarde.
+
+¿Sale siempre o depende de que no contesten?
+  Sin opciones sale siempre: un cumpleaños, un aviso, un recordatorio.
+  --if-no-reply (chat directo): se cancela si la persona escribe antes de la hora. Para un seguimiento.
+  --if-no-reply-from <contacto> (grupo, se puede repetir): se cancela si alguna de esas personas escribe en el grupo o en su chat directo. En un grupo siempre hay que nombrar a la persona.
+
+Qué cancela: cualquier mensaje posterior a programarlo (texto, audio, foto, sticker, ver una vez, o uno que no se pudo descifrar), sin mirar qué dice. No cuentan las reacciones, los votos, las llamadas, ni editar o borrar un mensaje de antes. En un chat directo también lo cancela un mensaje tuyo, salvo que sea otro programado: podés dejar varios seguimientos a la misma persona y, si contesta, se cancelan todos. En un grupo los tuyos no cuentan.
+
+Queda canceled, con quién escribió, dónde y cuándo en wa schedule show, y se avisa por el mismo canal. No se reactiva solo: si todavía hace falta, programalo de nuevo.
+
+Si a la hora el bridge no puede asegurar que vio todos los mensajes (desconectado o todavía recibiendo pendientes), espera; si en una hora no pudo comprobarlo, queda expired y avisa. Ante la duda no sale. Por lo mismo, programarlo exige el daemon conectado y al día.
+
+Una opción -- que no existe es un error y no programa nada. Si el mensaje empieza con --, poné -- antes del contacto.`,
     automation: `Conversaciones autónomas (eventos + espera + juez opcional):
   wa automation prompt add prueba --from grupo@g.us --to grupo@g.us --profile charla --any --debounce 15 --max-wait 60 --mode live --human-takeover off --paused --yes
   wa automation prompt add soporte --from cliente --to cliente --profile ejecutor --judge criterio --debounce 60 --max-wait 180 --mode observe --yes
@@ -1102,6 +1126,51 @@ async function automationCommand(args) {
   return usage()
 }
 
+async function scheduleAddCommand(args) {
+  const { at, target, text, ifNoReply, ifNoReplyFrom } = parseScheduleAdd(args)
+  if (!at || !target || !text) return usage()
+  const contact = await resolve(target)
+  // Only a real phone JID is kept as the re-resolvable identity; a LID or
+  // group is stored as is and never re-encoded as a phone number.
+  const originalJid = contact.originalJid || (contact.phone ? phoneToJid(contact.phone) : null)
+  const entry = {
+    target: contact.alias || contact.name || target,
+    jid: contact.jid, alias: contact.alias || null, phone: contact.phone || null, originalJid, text, at,
+  }
+  if (!ifNoReply && !ifNoReplyFrom.length) {
+    const message = await scheduledMessages.add(entry)
+    return console.log(`Scheduled ${message.id} for ${scheduledTimeLabel(message)} (${message.target}).`)
+  }
+  const isGroup = contact.jid.endsWith('@g.us')
+  if (!isGroup && ifNoReplyFrom.length) throw new Error('--if-no-reply-from es para grupos. En un chat directo usá --if-no-reply. No programé nada.')
+  if (isGroup && !ifNoReplyFrom.length) {
+    const group = await whatsappGroup(contact.jid).catch(() => null)
+    const people = (group?.participants || []).map((participant) => `\n  ${participantLabel(participant)}`).join('')
+    throw new Error(`En un grupo hay que decir de quién esperás la respuesta: --if-no-reply-from <contacto> (se puede repetir). No programé nada.${people ? `\nParticipantes:${people}` : ''}`)
+  }
+  const message = await createConditionalMessage({ ...entry, condition: { type: 'no_reply', from: await conditionPeople(contact.jid, ifNoReplyFrom) } })
+  console.log(`Scheduled ${message.id} for ${scheduledTimeLabel(message)} (${message.target}).`)
+  console.log(`Sale sólo ${conditionLabel(message)}. Mira ${watchedChatsLabel(message)}.${isGroup ? '' : ' Si escribís vos en ese chat, también se cancela.'}`)
+  console.log('Si a la hora no se puede comprobar, espera hasta una hora; después vence y no sale.')
+  if (process.platform !== 'darwin' && !await deliveryAlerts.load()) {
+    console.log('No hay un canal de avisos: si se cancela o vence, sólo se ve en `wa schedule list --all`. Se configura con `wa schedule alerts set`.')
+  }
+}
+
+// Who a group condition waits for. An alias, phone or JID is taken as such; a
+// name is looked up among the participants before anywhere else.
+async function conditionPeople(groupJid, queries) {
+  if (!queries.length) return []
+  const [aliases, group] = await Promise.all([loadAliases(), whatsappGroup(groupJid)])
+  return Promise.all(queries.map(async (query) => {
+    const address = Object.hasOwn(aliases, query.toLocaleLowerCase()) || query.includes('@') || /^[+\d][\d\s()-]*$/.test(query)
+    const participant = address ? null : participantByName(query, group.participants || [])
+    if (participant) return { jid: participant.jid, label: participant.name }
+    const contact = await resolve(query)
+    return { jid: contact.jid, label: contact.name || contact.alias || query }
+  }))
+}
+
 async function scheduleAlertsCommand(args) {
   const action = args.shift() || 'show'
   if (action === 'show') {
@@ -1141,7 +1210,13 @@ async function main() {
     const action = args.shift()
     if (action === 'list') {
       const all = args.includes('--all')
-      const messages = await scheduledMessages.list({ all })
+      const conditional = await conditionalMessages.list({ all }).catch((error) => {
+        console.error(`No pude leer los programados con condición: ${error.message}`)
+        process.exitCode = 1
+        return []
+      })
+      const messages = [...await scheduledMessages.list({ all }), ...conditional].sort((a, b) => new Date(a.dueAt) - new Date(b.dueAt))
+      if (args.includes('--json')) return console.log(JSON.stringify(messages.map((message) => scheduledMessageJson(message)), null, 2))
       if (!messages.length) return console.log(all ? 'No scheduled message history.' : 'No active scheduled messages.')
       console.log(all ? 'Historial de mensajes programados:' : 'Cola de mensajes programados:')
       for (const message of messages) console.log(formatScheduledMessage(message))
@@ -1149,28 +1224,21 @@ async function main() {
       return
     }
     if (action === 'show') {
-      const message = await scheduledMessages.get(args.shift())
+      const asJson = args.includes('--json')
+      const id = args.find((value) => value !== '--json')
+      const message = await scheduledMessages.get(id) || await conditionalMessages.get(id)
       if (!message) throw new Error('Unknown scheduled message.')
-      console.log(describeScheduledMessage(message))
+      console.log(asJson ? JSON.stringify(scheduledMessageJson(message), null, 2) : describeScheduledMessage(message))
       return
     }
     if (action === 'cancel') {
-      const message = await scheduledMessages.cancel(args.shift())
+      const id = args.shift()
+      const queue = await scheduledMessages.get(id) ? scheduledMessages : conditionalMessages
+      const message = await queue.cancel(id)
       return console.log(`Canceled scheduled message ${message.id}.`)
     }
     if (action === 'alerts') return scheduleAlertsCommand(args)
-    if (action === 'add') {
-      const at = extractOption(args, '--at')
-      const target = args.shift()
-      const text = args.join(' ').trim()
-      if (!at || !target || !text) return usage()
-      const contact = await resolve(target)
-      // Only a real phone JID is kept as the re-resolvable identity; a LID or
-      // group is stored as is and never re-encoded as a phone number.
-      const originalJid = contact.originalJid || (contact.phone ? phoneToJid(contact.phone) : null)
-      const message = await scheduledMessages.add({ target: contact.alias || contact.name || target, jid: contact.jid, alias: contact.alias || null, phone: contact.phone || null, originalJid, text, at })
-      return console.log(`Scheduled ${message.id} for ${formatScheduledMessage(message).split(' — ').slice(2, 3)[0]} (${message.target}).`)
-    }
+    if (action === 'add') return scheduleAddCommand(args)
     return usage()
   }
   if (command === 'automation') return automationCommand(args)
@@ -1256,7 +1324,7 @@ async function main() {
       const group = await whatsappGroup(jid)
       console.log(`Grupo: ${group.subject || jid}`)
       if (group.memberAddMode) console.log(`Agregar participantes: ${group.memberAddMode === MEMBER_ADD_MODES.all ? 'cualquiera' : 'sólo admins'}`)
-      for (const participant of group.participants || []) console.log(`${participant.jid}${participant.admin ? ` — ${participant.admin}` : ''}`)
+      for (const participant of group.participants || []) console.log([participant.jid, participant.name, participant.admin].filter(Boolean).join(' — '))
       return
     }
     if (action === 'member-add') {

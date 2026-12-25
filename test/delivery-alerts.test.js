@@ -3,7 +3,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { alertPayload, DeliveryAlerts } from '../src/delivery-alerts.js'
+import { alertPayload, alertSummary, DeliveryAlerts } from '../src/delivery-alerts.js'
 import { linkAlertMessage } from '../src/link-health.js'
 
 const failed = {
@@ -57,4 +57,25 @@ test('a link-health alert goes through the same configured channel', async (cont
   assert.equal(await alerts.notifyLink(alert), 'command')
   assert.deepEqual(calls[0].command, ['/usr/local/bin/notify', 'telegram', alert.summary])
   assert.deepEqual(JSON.parse(calls[0].input), alert.payload)
+})
+
+test('a message canceled by an answer says who wrote, where and when', async (context) => {
+  const { alerts, calls } = await alertsFor(context, { platform: 'linux' })
+  await alerts.save(['/usr/local/bin/notify'])
+  const canceled = {
+    ...failed, status: 'canceled', failureCode: null, lastError: null, attempts: 0, condition: { type: 'no_reply' },
+    cancelReason: { code: 'replied', person: 'Ana', chat: '100000000000001@lid', chatKind: 'group', chatLabel: 'Equipo', messageId: 'IN-1', at: '2026-11-02T11:00:00.000Z' },
+  }
+  await alerts.notify(canceled)
+  assert.match(calls[0].command[1], /el mensaje programado abcdef01 para Ana no sale: escribió Ana en el grupo Equipo \(.*\)\. Ver: wa schedule show abcdef0123456789abcdef0123456789$/)
+  assert.equal(JSON.parse(calls[0].input).cancelReason.messageId, 'IN-1')
+  assert.doesNotMatch(JSON.stringify(calls), /PRIVATE MESSAGE TEXT/)
+  assert.match(alertSummary({ ...canceled, cancelReason: { ...canceled.cancelReason, code: 'owner_messaged', person: null, chatKind: 'direct' } }), /no sale: escribiste vos en el chat directo/)
+})
+
+test('a conditional message that expired says it could not be checked; others keep their payload', () => {
+  const expired = { ...failed, status: 'expired', lastError: null, condition: { type: 'no_reply' }, waitReason: 'disconnected' }
+  assert.match(alertSummary(expired), /quedó expired\. No pude comprobar si ya habían escrito: WhatsApp está desconectado\. Ver:/)
+  assert.equal(alertPayload(expired).waitReason, 'disconnected')
+  assert.deepEqual(['cancelReason', 'waitReason'].filter((key) => key in alertPayload(failed)), [])
 })

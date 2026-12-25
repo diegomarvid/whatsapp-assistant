@@ -22,10 +22,14 @@ export function scheduledRecipient(message, aliases = {}) {
 // request) becomes uncertain and is never retried automatically, because a
 // duplicate private message is worse than a visible uncertain state.
 // Every failed, uncertain or expired entry is passed to notify().
+// A conditional queue also passes accept(), which entries may be claimed, and
+// confirm(), a synchronous last look right before the send that can still
+// cancel the entry or put it back to wait. Without them nothing is held back.
 export async function dispatchScheduledMessages({
   queue, canSend, resolveRecipient, send, logger, notify = () => {},
   maxMessages = 10, maxDelayMs = DEFAULT_MAX_DELIVERY_DELAY_MS,
   maxAttempts = MAX_DELIVERY_ATTEMPTS, retryDelaysMs = RETRY_DELAYS_MS,
+  accept, confirm = () => ({ state: 'clear' }),
 }) {
   const alert = (message) => {
     try {
@@ -39,14 +43,26 @@ export async function dispatchScheduledMessages({
     logger.error({ scheduledMessageId: message.id, status: message.status }, 'Scheduled message left its delivery window without being sent')
     alert(message)
   }
-  const result = { expired, sent: [], uncertain: [], failed: [], retrying: [] }
+  const result = { expired, sent: [], uncertain: [], failed: [], retrying: [], canceled: [], waiting: [] }
   if (!canSend()) return result
   for (let count = 0; count < maxMessages; count += 1) {
-    const message = await queue.claimDue()
+    const message = await queue.claimDue({ accept })
     if (!message) break
     try {
       const jid = await resolveRecipient(message)
       if (!jid) throw new DeliveryError('recipient_unresolved', 'The recipient could not be resolved to a current WhatsApp chat; nothing was sent.', { retryable: true })
+      const verdict = confirm(message, jid)
+      if (verdict.state === 'replied') {
+        const updated = await queue.cancelAnswered(message.id, verdict.reason)
+        result.canceled.push(updated)
+        logger.info({ scheduledMessageId: message.id, code: verdict.reason.code }, 'Canceled a conditional scheduled message: someone wrote first')
+        alert(updated)
+        continue
+      }
+      if (verdict.state !== 'clear') {
+        result.waiting.push(await queue.keepWaiting(message.id, verdict.reason))
+        continue
+      }
       const outcome = await send(message, jid)
       if (outcome?.pending) {
         const updated = await queue.uncertain(message.id, outcome.requestId)

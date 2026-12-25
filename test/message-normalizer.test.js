@@ -281,3 +281,10 @@ test('marks a message the companion could not decrypt so it can be recovered lat
   assert.equal(stub.undecrypted, true)
   assert.equal(safeMessage({ key: { id: 'ok', remoteJid: 'chat@lid' }, message: { conversation: 'hola' } }).undecrypted, false)
 })
+
+test('an edit names the message it edits, and a view-once without content is still marked', () => {
+  const edit = safeMessage({ key: { id: 'edit-1', remoteJid: 'chat@lid' }, message: { protocolMessage: { type: 14, key: { id: 'original-1' }, editedMessage: { conversation: 'corregido' } } } })
+  assert.deepEqual([edit.id, edit.editOfMessageId, edit.edited, edit.text], ['edit-1', 'original-1', true, 'corregido'])
+  assert.equal(safeMessage({ key: { id: 'plain-1', remoteJid: 'chat@lid' }, message: { conversation: 'hola' } }).editOfMessageId, null)
+  assert.equal(safeMessage({ key: { id: 'once-1', remoteJid: 'chat@lid', isViewOnce: true } }).viewOnce, true)
+})

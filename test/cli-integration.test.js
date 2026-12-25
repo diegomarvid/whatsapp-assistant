@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
+import { writeFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import test from 'node:test'
@@ -470,6 +471,143 @@ test('schedule add never re-encodes a LID or group as a phone number', async () 
   assert.equal(shown.status, 0, shown.stderr)
   assert.match(shown.stdout, /Estado: scheduled/)
   assert.match(shown.stdout, /Destinatario: Gisell/)
+})
+
+const queueFile = (name) => path.join(bridge.stateRoot, 'data', name)
+const readQueue = async (name) => JSON.parse(await fs.readFile(queueFile(name), 'utf8').catch(() => '{"messages":[]}')).messages
+const tomorrow = () => new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
+
+// Answers POST /scheduled like the bridge does: stores the entry in the
+// conditional queue with the condition it evaluated, and returns it.
+async function withConditionalBridge(run, { answer } = {}) {
+  const { ScheduledMessages } = await import('../src/scheduled-messages.js')
+  const group = fixtures.groups.groups[0]
+  group.participants = [
+    { jid: '111@lid', name: 'Gisell Pérez', admin: 'admin', phoneNumber: '598000@s.whatsapp.net' },
+    { jid: '333@lid', name: null, admin: null, phoneNumber: '598333@s.whatsapp.net' },
+  ]
+  const stored = { version: 2, messages: [] }
+  fixtures.postHandlers['/scheduled'] = answer || (({ condition, at, ...entry }) => {
+    const createdAt = Math.floor(Date.now() / 1000)
+    const people = condition.from.length ? condition.from : [{ jid: entry.jid, label: entry.target }]
+    const message = {
+      ...entry, id: `c0nd${stored.messages.length}`.padEnd(32, '0'), requestId: 'r', dueAt: new Date(at).toISOString(), status: 'scheduled', attempts: 0,
+      condition: {
+        type: 'no_reply', createdAt, confirmedAt: createdAt, people: people.map(({ jid, label }) => ({ label, jids: [jid] })),
+        chats: [{ kind: condition.from.length ? 'group' : 'direct', label: entry.target, jids: [entry.jid], knownIds: ['SECRET-BOOKKEEPING'] }],
+      },
+    }
+    stored.messages.push(message)
+    writeFileSync(queueFile('scheduled-conditional.json'), JSON.stringify(stored))
+    return { body: { message } }
+  })
+  try {
+    await run(new ScheduledMessages(queueFile('scheduled-conditional.json')))
+  } finally {
+    delete fixtures.postHandlers['/scheduled']
+    delete group.participants
+    await fs.rm(queueFile('scheduled-conditional.json'), { force: true })
+  }
+}
+
+test('a message without conditions never asks the bridge and prints what it always printed', async () => {
+  const writesBefore = bridge.writes.length
+  const result = await wa('schedule', 'add', 'Gisell', 'Feliz', 'cumple', '--at', tomorrow())
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /^Scheduled [0-9a-f]{32} for .+ \(.+\) \(Gisell\)\.\n$/)
+  assert.equal(bridge.writes.length, writesBefore)
+  const entry = (await readQueue('scheduled-messages.json')).at(-1)
+  assert.deepEqual([entry.text, 'condition' in entry], ['Feliz cumple', false])
+  assert.equal((await readQueue('scheduled-conditional.json')).length, 0)
+})
+
+test('--if-no-reply is created by the bridge and lives next to the others in list, show and cancel', async () => {
+  await withConditionalBridge(async () => {
+    const ordinary = await readQueue('scheduled-messages.json')
+    const at = tomorrow()
+    const result = await wa('schedule', 'add', '--at', at, '--if-no-reply', 'Gisell', '¿Pudiste verlo?')
+    assert.equal(result.status, 0, result.stderr)
+    assert.match(result.stdout, /Sale sólo si no escribe antes Gisell\. Mira el chat directo con Gisell\. Si escribís vos/)
+    assert.deepEqual([lastWrite().path, lastWrite().body], ['/scheduled', {
+      target: 'Gisell', jid: '111@lid', alias: null, phone: null, originalJid: null, text: '¿Pudiste verlo?', at, condition: { type: 'no_reply', from: [] },
+    }])
+    assert.deepEqual(await readQueue('scheduled-messages.json'), ordinary, 'an older bridge must never see it')
+
+    const [entry] = await readQueue('scheduled-conditional.json')
+    const list = await wa('schedule', 'list')
+    assert.match(list.stdout, /Gisell \[si no escribe antes Gisell\]: ¿Pudiste verlo\?/)
+    assert.match(list.stdout, /Gisell: Feliz cumple/)
+    const json = JSON.parse((await wa('schedule', 'list', '--json')).stdout)
+    assert.equal(json.length, ordinary.filter((message) => message.status === 'scheduled').length + 1)
+    assert.deepEqual(json.find((message) => message.id === entry.id).condition.people, ['Gisell'])
+    assert.doesNotMatch(JSON.stringify(json), /SECRET-BOOKKEEPING/)
+
+    assert.match((await wa('schedule', 'show', entry.id)).stdout, /Condición: sale sólo si no escribe antes Gisell \(mira el chat directo con Gisell\)/)
+    assert.equal(JSON.parse((await wa('schedule', 'show', entry.id, '--json')).stdout).state, 'scheduled')
+    const canceled = await wa('schedule', 'cancel', entry.id)
+    assert.equal(canceled.status, 0, canceled.stderr)
+    assert.equal((await readQueue('scheduled-conditional.json'))[0].status, 'canceled')
+  })
+})
+
+test('a group condition needs the person, found by name among the participants', async () => {
+  await withConditionalBridge(async () => {
+    const at = tomorrow()
+    const writesBefore = bridge.writes.length
+    const missing = await wa('schedule', 'add', '--at', at, '--if-no-reply', 'work@g.us', 'Hola')
+    assert.notEqual(missing.status, 0)
+    assert.match(missing.stderr, /--if-no-reply-from <contacto>.*No programé nada\.\nParticipantes:\n {2}Gisell Pérez \(598000@s\.whatsapp\.net\)\n {2}598333@s\.whatsapp\.net/)
+    const direct = await wa('schedule', 'add', '--at', at, '--if-no-reply-from', 'Gisell', 'Gisell', 'Hola')
+    assert.notEqual(direct.status, 0)
+    assert.match(direct.stderr, /es para grupos/)
+    assert.equal(bridge.writes.length, writesBefore)
+
+    const added = await wa('schedule', 'add', '--at', at, '--if-no-reply-from', 'gisell', '--if-no-reply-from', '333@lid', 'work@g.us', 'Hola')
+    assert.equal(added.status, 0, added.stderr)
+    assert.deepEqual(lastWrite().body.condition, { type: 'no_reply', from: [{ jid: '111@lid', label: 'Gisell Pérez' }, { jid: '333@lid', label: '333@lid' }] })
+    assert.match((await wa('groups', 'participants', 'work@g.us')).stdout, /^111@lid — Gisell Pérez — admin\n333@lid$/m)
+  })
+})
+
+test('an unknown schedule option schedules nothing', async () => {
+  const before = await readQueue('scheduled-messages.json')
+  const writesBefore = bridge.writes.length
+  const result = await wa('schedule', 'add', '--at', tomorrow(), '--if-noreply', 'Gisell', 'Hola')
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /Opción desconocida: --if-noreply\. No programé nada/)
+  assert.deepEqual(await readQueue('scheduled-messages.json'), before)
+  assert.equal(bridge.writes.length, writesBefore)
+})
+
+test('a bridge that does not know conditions, or refuses one, leaves nothing scheduled', async () => {
+  const before = await readQueue('scheduled-messages.json')
+  const add = () => wa('schedule', 'add', '--at', tomorrow(), '--if-no-reply', 'Gisell', 'Hola')
+  for (const status of [404, 405]) {
+    await withConditionalBridge(async () => {
+      const result = await add()
+      assert.notEqual(result.status, 0)
+      assert.match(result.stderr, /No programé nada: el daemon que está corriendo es de una versión anterior.*wa daemon restart/)
+    }, { answer: () => ({ status, body: { error: status === 404 ? 'not_found' : 'method_not_allowed' } }) })
+  }
+  await withConditionalBridge(async () => {
+    const result = await add()
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, /No programé nada: ahora no puedo saber/)
+  }, { answer: () => ({ status: 409, body: { error: 'not_covered', message: 'No programé nada: ahora no puedo saber si ya te escribieron.' } }) })
+  assert.deepEqual(await readQueue('scheduled-messages.json'), before)
+  assert.deepEqual(await readQueue('scheduled-conditional.json'), [])
+})
+
+test('a damaged conditional file does not hide the ordinary queue', async () => {
+  await fs.writeFile(queueFile('scheduled-conditional.json'), '{"version":2,"messages":{}}')
+  try {
+    const result = await wa('schedule', 'list')
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, /No pude leer los programados con condición/)
+    assert.match(result.stdout, /Gisell: Feliz cumple/)
+  } finally {
+    await fs.rm(queueFile('scheduled-conditional.json'), { force: true })
+  }
 })
 
 test('schedule alerts can be configured and exercised without touching WhatsApp', async () => {
