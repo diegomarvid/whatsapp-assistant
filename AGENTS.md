@@ -82,6 +82,14 @@ the same person but miss their current messages. Use `wa latest-incoming` for
 “el último mensaje que me mandó X”; use `wa latest` only when the newest event
 regardless of sender is intended.
 
+When an attachment is mentioned without its chat (“te mandé un audio”), use
+`wa media latest --type audio --from me` (`--from incoming` for one received):
+it scans every chat in the window, reports coverage and prints the exact
+download command. `wa find` also matches groups by title (from the mirror,
+without querying WhatsApp), and `wa groups list [text]` lists every group of
+the account with its JID; `wa groups find` is for curating a
+private list, not for locating one group.
+
 For a bounded request such as “review today's conversation with X about Y”,
 prefer `wa review <contact> --date today --from incoming --any <terms...> --context 4 --ids`
 over combining a short history with ad-hoc search. It

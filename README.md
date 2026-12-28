@@ -40,7 +40,9 @@ npm install -g @diegomarvid/whatsapp-assistant && wa setup
 ### 💬 Leer conversaciones con contexto real
 
 - Encontrar personas por alias, teléfono, nombre de WhatsApp o actividad
-  reciente: `wa find "Florencia"`.
+  reciente, y grupos por su título: `wa find "Florencia"`, `wa find "Data"`.
+- Encontrar el último audio, imagen o archivo sin saber en qué chat está:
+  `wa media latest --type audio --from me`.
 - Ver el último mensaje entrante, la conversación reciente o buscar en todos
   los chats de la ventana: `latest-incoming`, `history`, `search` y
   `search-all`.
@@ -184,9 +186,12 @@ adivinar el estado de WhatsApp. El recorrido seguro es:
 wa help ai
 wa help commands
 
-# 1. Resolver la persona y comprobar que el mirror está actualizado
+# 1. Resolver la persona (o el grupo, por título) y comprobar que el mirror está actualizado
 wa find "Nombre"
 wa coverage contacto
+
+# “Te mandé un audio” sin decir el chat: chat, JID, ID y el comando para bajarlo
+wa media latest --type audio --from me
 
 # 2. Leer hechos recientes, con IDs para cualquier acción posterior
 wa latest-incoming contacto --ids
@@ -506,8 +511,8 @@ Contactos como complemento. No copia la agenda al mirror.
 | `wa status` | Estado del bridge, cantidad de mensajes cacheados y `healthy`/`linkHealth`: si WhatsApp terminó de entregar la cola offline y si el servidor está cortando la conexión por acks pendientes. |
 | `wa doctor` | Diagnóstico sin secretos: daemon, rutas privadas, SQLite, QR y health. No dice `ready` si la conexión está abierta pero no entran mensajes. |
 | `wa qr` | Abre el QR en macOS o lo imprime en la terminal (ideal por SSH). |
-| `wa find "Nombre"` | Busca aliases, identidad WhatsApp, mensajes recientes y Contactos de macOS opcionales. |
-| `wa recent 20` | Chats individuales recientes con identidad WhatsApp. |
+| `wa find "Nombre"` | Busca aliases, identidad WhatsApp, grupos por título (con su JID), mensajes recientes y Contactos de macOS opcionales. Primero los nombres y títulos (exactos antes que parciales), después los chats que sólo lo mencionan. Los grupos salen del mirror local (los que tuvieron actividad); para cualquier grupo de la cuenta, `wa groups list <texto>`. |
+| `wa recent 20` | Chats con actividad reciente, directos y grupos juntos como en WhatsApp; los grupos llevan `· grupo` y su JID. `--direct` o `--groups` filtran. |
 | `wa latest contacto` | Último evento del chat, entrante o saliente. |
 | `wa latest-incoming contacto` | Último mensaje **recibido** de ese contacto. |
 | `wa history contacto 20 --ids` | Últimos mensajes, con IDs para descargar, responder o reaccionar. |
@@ -580,6 +585,7 @@ interpretación sigue en la IA que invoca el CLI.
 
 | Comando | Para qué sirve |
 | --- | --- |
+| `wa groups list [texto]` | Sin texto: todos los grupos conocidos (los que WhatsApp lista para la cuenta y los que tienen actividad en el mirror) con título, JID, última actividad y participantes; muestra 50 (`--limit N` o `--all`). Con texto filtra por título; si el texto es el nombre de una lista guardada, muestra esa lista como antes. |
 | `wa groups find maspeak` | Muestra grupos ya confirmados y propone candidatos recientes. |
 | `wa groups inspect <jid>` | Lee título, descripción y mensajes recientes antes de clasificar. |
 | `wa groups add maspeak <jid>` | Guarda un grupo confirmado en la lista privada. |
@@ -596,6 +602,7 @@ siempre vuelve a revisar los grupos actuales para poder descubrir nuevos.
 
 | Comando | Para qué sirve |
 | --- | --- |
+| `wa media latest [--type audio\|image\|video\|file\|sticker] [--from me\|incoming] [--since 2h\|7d] [--direct\|--groups] [--limit N] [--json]` | El adjunto más nuevo en **cualquier** chat, para “te mandé un audio” sin decir dónde: chat, JID, ID, hora, si está disponible y el comando exacto para bajarlo (`wa audio <jid> <id>`, o `wa transcribe`). Revisa los chats del más activo al menos dentro de la ventana (7 días por defecto) y avisa si el bridge o el chat del resultado no tienen cobertura `fresh`. Sin `--type`: audio, imagen, video y archivo. `--json` devuelve `wa-media.v1`. |
 | `wa audios contacto` | Lista audios recientes y si su envelope está disponible. |
 | `wa audio contacto <message-id>` | Descarga un audio seleccionado. |
 | `wa transcribe setup` | Instala el backend Python aislado, sin descargar modelo. |
