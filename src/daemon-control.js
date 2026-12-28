@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { daemonNodePathForInstall, inspectDaemonNode, nodePathFromLaunchAgent, nodePathFromSystemdUnit } from './daemon-node.js'
 import { run, tryRun } from './exec.js'
 import { launchAgentLabel, launchAgentPlist } from './launch-agent.js'
 import { paths, projectRoot } from './runtime-paths.js'
@@ -51,7 +52,8 @@ export async function installDaemon() {
   const serverPath = path.join(projectRoot, 'src', 'server.js')
   const entryPath = process.env.WA_DAEMON_ENTRY || serverPath
   const entryArguments = process.env.WA_DAEMON_ENTRY ? ['__daemon'] : []
-  const nodePath = process.env.WA_DAEMON_NODE || process.execPath
+  // Never a versioned Homebrew Cellar path: it stops starting after `brew upgrade`.
+  const nodePath = daemonNodePathForInstall()
   const workingDirectory = process.env.WA_DAEMON_CWD || path.dirname(serverPath)
   const bridgePort = process.env.WA_BRIDGE_PORT || null
   if (process.platform === 'linux') {
@@ -77,6 +79,25 @@ export async function installDaemon() {
   await fs.writeFile(launchAgentPath, plist, { mode: 0o600 })
   tryRun('launchctl', ['bootout', launchctlDomain(), launchAgentPath])
   run('launchctl', ['bootstrap', launchctlDomain(), launchAgentPath])
+}
+
+// The Node.js binary the installed daemon file names (null when no daemon is
+// installed or the file cannot be read), inspected for the next start.
+export async function configuredDaemonNode({ probe = false } = {}) {
+  let nodePath = null
+  if (process.platform === 'linux') {
+    const unit = await fs.readFile(systemdUnitPath, 'utf8').catch(() => null)
+    nodePath = unit && nodePathFromSystemdUnit(unit)
+  } else if (process.platform === 'darwin') {
+    const plist = await fs.readFile(launchAgentPath, 'utf8').catch(() => null)
+    nodePath = plist && nodePathFromLaunchAgent(plist)
+    if (plist && !nodePath) {
+      // A binary plist (e.g. after `defaults write`) is not XML text.
+      const extracted = tryRun('plutil', ['-extract', 'ProgramArguments.0', 'raw', '-o', '-', launchAgentPath])
+      nodePath = extracted.status === 0 ? extracted.stdout.trim() || null : null
+    }
+  }
+  return nodePath ? inspectDaemonNode(nodePath, { probe }) : null
 }
 
 export async function daemonStatus() {

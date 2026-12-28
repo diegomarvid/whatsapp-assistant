@@ -16,7 +16,8 @@ import {
 import { contactIdentity, formatTime, groupReceiptReport, linksForMessage, pollReport, printMessages } from '../src/cli-format.js'
 import { REVIEW_TIME_ZONE, formatReviewLocalTimestamp, reviewWindow, selectConversationReview } from '../src/conversation-review.js'
 import { aliasAddress, aliasIdentity, cacheMatches, loadAliases, phoneFromJid, phoneToJid, recentChats, resolveContact as resolve, saveAliases } from '../src/contact-resolve.js'
-import { daemonDisplayName, daemonStatus, installDaemon, launchAgentPath, lingerInstruction, linuxServiceDiagnostics, restartDaemon, systemdUnitPath, uninstallDaemon } from '../src/daemon-control.js'
+import { configuredDaemonNode, daemonDisplayName, daemonStatus, installDaemon, launchAgentPath, lingerInstruction, linuxServiceDiagnostics, restartDaemon, systemdUnitPath, uninstallDaemon } from '../src/daemon-control.js'
+import { daemonNodeAdvice, daemonNodePathForInstall, isFatalDaemonNodeProblem } from '../src/daemon-node.js'
 import { tryRun } from '../src/exec.js'
 import { AgentProfiles, PROVIDER_CATALOG_VERSION, PROVIDERS, ProviderDetections, formatAgentProfile, inspectPromptFile, probeProvider, providerCatalog } from '../src/agent-providers.js'
 import { validateProviderProfile } from '../src/agent-provider-runner.js'
@@ -452,7 +453,7 @@ Guías: docs/autonomous-conversations.md y docs/draft-review.md. automation forw
     agents: `Perfiles de proveedores de IA:\n  Claude: wa agents profile set seguimiento --provider claude --model opus --effort xhigh --prompt-file /ruta/absoluta/prompt.md\n  Código acotado: wa agents profile set nelcor --provider claude --model opus --effort medium --prompt-file /ruta/prompt.md --workspace /ruta/absoluta/repo\n  Codex:  wa agents profile set seguimiento-codex --provider codex --model gpt-5.6-luna --reasoning-effort max --prompt-file /ruta/absoluta/prompt.md\n  wa agents profile list\n  wa agents profile show seguimiento\n  wa agents doctor seguimiento       # binario, versión y flags reales; no consume tokens\n  wa agents validate seguimiento     # prueba mínima neutra; sí puede consumir el proveedor\n  wa agents validate seguimiento --with-prompt  # prueba explícita incluyendo el prompt real\n\nEstos comandos no crean reglas ni envían WhatsApps. El catálogo trae aliases útiles pero no bloquea modelos nuevos o IDs exactos: un perfil acepta el identificador que escribas. En Codex, “Luna Max” significa \`--model gpt-5.6-luna --reasoning-effort max\`. \`doctor\` detecta cambios del binario y \`validate\` prueba el proveedor, autenticación, modelo y flags elegidos. Claude usa \`--effort\`; Codex usa \`--reasoning-effort\`, que se traduce a su configuración \`model_reasoning_effort\`. \`--workspace\` agrega edición y Bash únicamente dentro de ese directorio local; sin él el agente queda WhatsApp-only. Los prompts se guardan como archivo privado referenciado por ruta, con huella y permisos seguros. Para una automatización, el prompt no devuelve una acción estructurada: usa el CLI \`wa\` directamente dentro del scope autorizado.`,
     data: `Disponibilidad de datos (leer antes de sacar conclusiones):\n\nVentana y sincronización:\n  - El default local es 7 días; ver o cambiar la ventana con wa history-policy show|set <days|all>.\n  - Más de 7 días pide full-history a WhatsApp con perfil desktop. El proveedor decide cuánto entrega y puede limitarlo o fallar; no es un archivo garantizado.\n  - wa backfill le pide al teléfono, sin QR, los mensajes anteriores de cada chat hasta cubrir la ventana y el reenvío de mensajes que llegaron sin poder descifrarse. Necesita el teléfono prendido; el teléfono decide qué devuelve.\n  - Usar wa coverage <contacto> antes de decir que “último” está actualizado.\n\nSe puede consultar de antes de instalar, sólo si WhatsApp lo incluyó en el sync y permanece dentro de la ventana configurada:\n  - texto, hora, remitente, citas, tipo de mensaje y adjuntos disponibles;\n  - el contenido actual de mensajes editados o efímeros que haya llegado en el sync;\n  - reacciones o receipts únicamente si llegaron dentro de ese mensaje sincronizado.\n\nNo se puede reconstruir retroactivamente:\n  - historial que WhatsApp no devolvió, ni el texto original de una edición;\n  - quién leyó, entregó o reaccionó antes de que el bridge recibiera ese dato;\n  - votos de encuestas anteriores si no se observó su clave y su actualización;\n  - cambios de grupo, llamadas perdidas, borrados y la secuencia histórica de eventos previos.\n\nDesde que el bridge está conectado y sano:\n  - entran mensajes nuevos, cambios de edición/borrado y adjuntos de la ventana;\n  - se guardan receipts, delivery, reacciones, votos de encuestas, llamadas y eventos de grupo que WhatsApp entregue;\n  - cada mensaje nuevo incluye preview factual de link, cita, menciones, forwarding y metadatos de media cuando WhatsApp los trae;\n  - estas señales siguen siendo reportes de WhatsApp, no prueba de intención humana.\n\nLímites que nunca se infieren:\n  - sin read receipt no significa “no lo vio” ni “me está ignorando”;\n  - receipts individuales de grupo aplican a mensajes propios;\n  - mensajes view-once no se exponen ni descargan;\n  - canales/newsletters, comunidades y estados no se espejan: sólo chats directos y grupos.\n\nComandos útiles: wa history-policy show, wa coverage <contacto>, wa history <contacto> 20 --ids, wa message <contacto> <id>.`,
     media: `Adjuntos:\n  wa media latest --type audio --from me   # el más nuevo en cualquier chat; trae el comando para bajarlo\n  wa audios contacto / wa audio contacto <message-id>\n  wa images contacto / wa image contacto <message-id>\n  wa videos contacto / wa video contacto <message-id>\n  wa stickers contacto / wa sticker contacto <message-id>\n  wa files contacto / wa file contacto <message-id>\n  wa contacts photo contacto [--out /ruta/foto.jpg]   # foto de perfil actual\n  wa send-image contacto /ruta/foto.jpg [caption]\n  wa send-video contacto /ruta/video.mp4 [caption]\n  wa send-audio contacto /ruta/audio.ogg [--voice]\n\nEl CLI descarga sólo el adjunto seleccionado y devuelve un path absoluto para que la IA lo abra con sus propias capacidades. wa media latest revisa todos los chats de la ventana (por defecto 7 días; --since para cambiarla), del más activo al menos, y avisa si la cobertura no es fresh. Sin --type busca audio, imagen, video y archivo; los stickers sólo con --type sticker. La transcripción es opcional y local; nunca descarga un modelo sin aprobación explícita.`,
-    daemon: `Servicio local:\n  wa daemon status\n  wa daemon restart\n  wa doctor\n\nEn macOS, setup instala un LaunchAgent. En Linux con systemd, instala un servicio de usuario. En ambos casos, mantenerlo activo permite recibir eventos nuevos. Un restart normal conserva auth y no necesita QR. Después de reiniciar, verificar healthy: true en wa status (connection: open sola no prueba que entren mensajes; linkHealth.reasons dice qué falta).\n\nEn un VPS Linux, habilitá linger una vez para que sobreviva al logout y reboot:\n  sudo loginctl enable-linger "$USER"\n\nNo ejecutar wa con sudo: el daemon debe correr con el mismo usuario que escaneó el QR.`,
+    daemon: `Servicio local:\n  wa daemon status\n  wa daemon restart\n  wa doctor\n\nEn macOS, setup instala un LaunchAgent. En Linux con systemd, instala un servicio de usuario. En ambos casos, mantenerlo activo permite recibir eventos nuevos. Un restart normal conserva auth y no necesita QR. Después de reiniciar, verificar healthy: true en wa status (connection: open sola no prueba que entren mensajes; linkHealth.reasons dice qué falta).\n\nSi después de un brew upgrade wa status falla con fetch failed, wa doctor muestra daemon.node: un Node que ya no arranca se arregla con wa setup (reescribe el daemon con la ruta estable de Homebrew; no pide QR).\n\nEn un VPS Linux, habilitá linger una vez para que sobreviva al logout y reboot:\n  sudo loginctl enable-linger "$USER"\n\nNo ejecutar wa con sudo: el daemon debe correr con el mismo usuario que escaneó el QR.`,
     privacy: `Privacidad y límites:\n  - API sólo en 127.0.0.1.\n  - Retención default: 7 días; una ventana mayor requiere una elección explícita con wa history-policy.\n  - auth, SQLite, token y aliases no entran a Git ni Homebrew.\n  - No resetear auth ni pedir QR por un mensaje aparentemente viejo: usar doctor, status y coverage primero.`,
   }
   if (!topic) return usage()
@@ -584,13 +585,26 @@ function linkHealthNextStep(linkHealth) {
   return steps.join(' ')
 }
 
+function daemonNodeReport(node) {
+  if (!node) return { node: null, advice: null }
+  const advice = daemonNodeAdvice(node, { installPath: daemonNodePathForInstall() })
+  return { node: { ...node, advice }, advice }
+}
+
 async function doctor() {
   let health = null
   try { health = await request('/health') } catch {}
   const daemon = process.platform === 'linux'
     ? { ...linuxServiceDiagnostics(), unitExists: await fileExists(systemdUnitPath) }
     : { type: 'launch-agent', label: launchAgentLabel, plistExists: await fileExists(launchAgentPath) }
-  const nextStep = process.platform === 'linux' && daemon.userManager === null
+  // A bridge running from memory can be healthy while its binary is already
+  // unable to start again: report it before the next restart crash-loops.
+  const { node: daemonNode, advice: daemonNodeStep } = daemonNodeReport(await configuredDaemonNode({ probe: true }))
+  daemon.node = daemonNode
+  const warnings = daemonNodeStep && !isFatalDaemonNodeProblem(daemonNode) ? [daemonNodeStep] : []
+  const nextStep = isFatalDaemonNodeProblem(daemonNode)
+    ? daemonNodeStep
+    : process.platform === 'linux' && daemon.userManager === null
       ? 'A systemd user manager is unavailable. Log in through systemd or run the bridge under the VPS supervisor.'
       : process.platform === 'linux' && daemon.linger === false
         ? `Run \`${lingerInstruction()}\` once so the bridge survives VPS logout and reboot, then run \`wa daemon restart\`.`
@@ -611,8 +625,25 @@ async function doctor() {
     sqliteExists: await fileExists(path.join(dataDir, 'mirror.sqlite')),
     qrPending: health?.qrPending === true,
     health,
+    warnings,
     nextStep,
   }, null, 2))
+}
+
+async function showStatus() {
+  let health
+  try {
+    health = await request('/health')
+  } catch (error) {
+    // "fetch failed" alone hides a daemon that cannot start its Node.js binary.
+    const { node, advice } = daemonNodeReport(await configuredDaemonNode({ probe: true }))
+    if (isFatalDaemonNodeProblem(node)) throw new Error(`${error.message}\n${advice}`)
+    throw error
+  }
+  console.log(JSON.stringify(health, null, 2))
+  // Cheap check only (no spawn): the configured binary exists and is stable.
+  const { advice } = daemonNodeReport(await configuredDaemonNode())
+  if (advice) console.error(`wa: warning: ${advice}`)
 }
 
 async function setup() {
@@ -1293,7 +1324,7 @@ async function main() {
     if (action === 'uninstall') { await uninstallDaemon(); return console.log('Daemon removed. Private state was preserved.') }
     return usageError(command)
   }
-  if (command === 'status') return console.log(JSON.stringify(await request('/health'), null, 2))
+  if (command === 'status') return showStatus()
   if (command === 'aliases') {
     const aliases = await loadAliases()
     const entries = Object.entries(aliases)

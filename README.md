@@ -775,6 +775,11 @@ y los demás clientes vinculados; comprobar también el comportamiento del telé
 - Los estados de WhatsApp que llegan como stanza `<status>` (Baileys rc14 no
   los confirma) los confirma el bridge con el ack de transporte, sin marcarlos
   como vistos ni guardarlos; si no, el servidor retiene la cola offline.
+- Si `wa status` dice `fetch failed` justo después de un `brew upgrade`, mirá
+  `daemon.node` en `wa doctor`: el daemon puede estar apuntando a un Node que ya
+  no arranca. `wa setup` lo reescribe con la ruta estable de Homebrew
+  (`/opt/homebrew/opt/node/bin/node`, nunca la versionada de `Cellar/`) y no
+  pide QR.
 - Un reinicio normal con las credenciales existentes **no necesita QR**.
 - Pedir o resetear la sesión es el último recurso: seguí el checklist completo
   en [`docs/onboarding-and-recovery.md`](docs/onboarding-and-recovery.md).
