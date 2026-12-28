@@ -779,7 +779,9 @@ y los demás clientes vinculados; comprobar también el comportamiento del telé
   `daemon.node` en `wa doctor`: el daemon puede estar apuntando a un Node que ya
   no arranca. `wa setup` lo reescribe con la ruta estable de Homebrew
   (`/opt/homebrew/opt/node/bin/node`, nunca la versionada de `Cellar/`) y no
-  pide QR.
+  pide QR. `wa daemon restart` revisa ese binario antes de reiniciar: si no
+  arranca, reescribe el daemon con el Node que escribiría `wa setup`, y si
+  ese tampoco arranca, no reinicia y deja el bridge como está.
 - Un reinicio normal con las credenciales existentes **no necesita QR**.
 - Pedir o resetear la sesión es el último recurso: seguí el checklist completo
   en [`docs/onboarding-and-recovery.md`](docs/onboarding-and-recovery.md).

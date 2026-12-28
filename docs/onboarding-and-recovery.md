@@ -551,6 +551,15 @@ stderr when the configured binary is missing or versioned. The fix is
 `wa setup` (or `wa daemon install`): it rewrites the daemon file and restarts
 the bridge with the existing session, without a QR.
 
+`wa daemon restart` runs the same inspection first and never restarts into a
+crash loop. A working binary restarts exactly as before. A missing,
+non-executable or unstartable one is replaced: if the binary `wa setup` would
+write starts, the daemon file is rewritten with it and restarted, and the
+command says so. Otherwise it refuses with the doctor advice, exits non-zero
+and leaves the running bridge alone. `wa setup` / `wa daemon install` likewise
+refuse, before writing or stopping anything, when the binary they would write
+cannot start.
+
 ## Recovery checklist — before ever asking for a QR
 
 If the bridge log reports `(updates || []) is not iterable` while processing

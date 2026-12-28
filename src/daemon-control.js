@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { daemonNodePathForInstall, inspectDaemonNode, nodePathFromLaunchAgent, nodePathFromSystemdUnit } from './daemon-node.js'
+import { daemonNodePathForInstall, inspectDaemonNode, installNodeRefusal, isFatalDaemonNodeProblem, nodePathFromLaunchAgent, nodePathFromSystemdUnit, restartNodeRefusal } from './daemon-node.js'
 import { run, tryRun } from './exec.js'
 import { launchAgentLabel, launchAgentPlist } from './launch-agent.js'
 import { paths, projectRoot } from './runtime-paths.js'
@@ -48,12 +48,16 @@ export function daemonDisplayName() {
 
 export async function installDaemon() {
   assertSetupPrerequisites()
+  // Never a versioned Homebrew Cellar path: it stops starting after `brew upgrade`.
+  const nodePath = daemonNodePathForInstall()
+  // Checked before writing anything or stopping a running bridge: a binary
+  // that cannot start would only leave launchd/systemd crash-looping it.
+  const node = inspectDaemonNode(nodePath, { probe: true })
+  if (isFatalDaemonNodeProblem(node)) throw new Error(installNodeRefusal(node))
   await ensureRuntimeDirectories()
   const serverPath = path.join(projectRoot, 'src', 'server.js')
   const entryPath = process.env.WA_DAEMON_ENTRY || serverPath
   const entryArguments = process.env.WA_DAEMON_ENTRY ? ['__daemon'] : []
-  // Never a versioned Homebrew Cellar path: it stops starting after `brew upgrade`.
-  const nodePath = daemonNodePathForInstall()
   const workingDirectory = process.env.WA_DAEMON_CWD || path.dirname(serverPath)
   const bridgePort = process.env.WA_BRIDGE_PORT || null
   if (process.platform === 'linux') {
@@ -119,15 +123,32 @@ export async function daemonStatus() {
   console.log(result.stdout.trim())
 }
 
+// Returns { action: 'installed' | 'restarted' | 'rewritten', ... }. Before a
+// restart, the configured Node.js binary gets the same inspection as doctor:
+// a broken one is never restarted into a crash loop. If `wa setup` would write
+// a binary that starts, the daemon is rewritten with it (which restarts it);
+// otherwise the restart is refused and the running bridge is left alone.
 export async function restartDaemon() {
-  if (process.platform === 'linux') {
-    if (!await fileExists(systemdUnitPath)) return installDaemon()
-    run('systemctl', ['--user', 'restart', systemdServiceName])
-    return
+  const linux = process.platform === 'linux'
+  if (!linux && process.platform !== 'darwin') throw new Error(`No managed daemon is available for ${process.platform}.`)
+  if (!await fileExists(linux ? systemdUnitPath : launchAgentPath)) {
+    await installDaemon()
+    return { action: 'installed' }
   }
-  if (process.platform !== 'darwin') throw new Error(`No managed daemon is available for ${process.platform}.`)
-  if (!await fileExists(launchAgentPath)) return installDaemon()
-  run('launchctl', ['kickstart', '-k', `${launchctlDomain()}/${launchAgentLabel}`])
+  const configured = await configuredDaemonNode({ probe: true })
+  if (isFatalDaemonNodeProblem(configured)) {
+    const installPath = daemonNodePathForInstall()
+    const candidate = installPath === configured.path ? null : inspectDaemonNode(installPath, { probe: true })
+    if (!candidate || isFatalDaemonNodeProblem(candidate)) throw new Error(restartNodeRefusal(configured, candidate))
+    await installDaemon()
+    // launchctl bootout + bootstrap already restarted it; `enable --now` does
+    // not restart a unit that is still running from memory.
+    if (linux) run('systemctl', ['--user', 'restart', systemdServiceName])
+    return { action: 'rewritten', previous: configured, nodePath: installPath }
+  }
+  if (linux) run('systemctl', ['--user', 'restart', systemdServiceName])
+  else run('launchctl', ['kickstart', '-k', `${launchctlDomain()}/${launchAgentLabel}`])
+  return { action: 'restarted' }
 }
 
 export async function uninstallDaemon() {

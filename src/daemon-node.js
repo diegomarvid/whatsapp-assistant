@@ -137,6 +137,34 @@ export function daemonNodeAdvice(report, { installPath } = {}) {
   return `${where} is a versioned Homebrew path; the next \`brew upgrade\` can leave it unable to start${report.stablePath ? ` (stable path: \`${report.stablePath}\`)` : ''}. ${rewrite}`
 }
 
+export function daemonNodeProblemPhrase(report) {
+  if (report?.problem === 'missing') return 'no longer exists'
+  if (report?.problem === 'not_executable') return 'is not executable'
+  if (report?.problem === 'fails_to_start') return `fails to start (${report.error})`
+  return null
+}
+
+function repairNode(report) {
+  const formula = homebrewFormula(report.path)
+  return `repair that Node.js installation${formula ? ` (\`brew reinstall ${formula}\`)` : ''} or point WA_DAEMON_NODE at a working one`
+}
+
+// Why `wa setup` / `wa daemon install` refuse: the binary they would write
+// cannot start either, so installing would only crash-loop the bridge.
+export function installNodeRefusal(report) {
+  return `Not installing the daemon: the Node.js binary it would run, \`${report.path}\`, ${daemonNodeProblemPhrase(report)}. ${repairNode(report)[0].toUpperCase()}${repairNode(report).slice(1)}, then retry. The daemon file and any running bridge were left alone.`
+}
+
+// Why `wa daemon restart` refuses: the configured binary is broken and
+// rewriting the daemon cannot fix it (same path, or the candidate is broken too).
+export function restartNodeRefusal(configured, candidate) {
+  const where = `the daemon's Node.js binary \`${configured.path}\` ${daemonNodeProblemPhrase(configured)}`
+  const fix = !candidate || candidate.path === configured.path
+    ? `\`wa setup\` would write that same path: ${repairNode(configured)}, then run \`wa daemon restart\`.`
+    : `The Node.js \`wa setup\` would write instead, \`${candidate.path}\`, ${daemonNodeProblemPhrase(candidate)} too: ${repairNode(candidate)}, then run \`wa daemon restart\`.`
+  return `Not restarting: ${where}, so the bridge would crash-loop. ${fix} The running bridge was left alone.`
+}
+
 // <prefix>/Cellar/<formula>/... or <prefix>/opt/<formula>/bin/... next to a Cellar.
 function homebrewFormula(binaryPath) {
   const cellar = homebrewCellarBinary(binaryPath)

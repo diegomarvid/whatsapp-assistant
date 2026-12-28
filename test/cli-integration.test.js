@@ -956,6 +956,108 @@ test('doctor warns about a working versioned Homebrew node without hiding ready'
   }
 })
 
+// `wa daemon restart` / `wa daemon install` against fake launchctl/systemctl
+// that only log their arguments, with daemon files in a temporary HOME. The
+// guard proves the fakes win before anything could reach the real service.
+async function fakeServiceManager(t) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'wa-fake-service-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  const log = path.join(dir, 'calls.log')
+  for (const name of ['launchctl', 'systemctl']) {
+    await fakeNode(dir, `bin/${name}`, `#!/bin/sh\necho "${name} $*" >> "$FAKE_SERVICE_LOG"\necho fake-${name}\n`)
+  }
+  const env = { PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`, FAKE_SERVICE_LOG: log }
+  for (const name of ['launchctl', 'systemctl']) {
+    const probe = await new Promise((resolve) => execFile(process.execPath, ['-e', `process.stdout.write(require('node:child_process').spawnSync('${name}', ['__probe'], { encoding: 'utf8' }).stdout)`], { env: { ...process.env, ...env } }, (error, stdout) => resolve(stdout)))
+    assert.equal(probe.trim(), `fake-${name}`, `the fake ${name} must resolve first`)
+  }
+  await fs.rm(log, { force: true })
+  return { env, calls: async () => (await fs.readFile(log, 'utf8').catch(() => '')).trim().split('\n').filter(Boolean) }
+}
+
+function daemonFile(home) {
+  return process.platform === 'linux'
+    ? path.join(home, '.config', 'systemd', 'user', systemdServiceName)
+    : path.join(home, 'Library', 'LaunchAgents', `${launchAgentLabel}.plist`)
+}
+
+const restartCall = process.platform === 'linux' ? `systemctl --user restart ${systemdServiceName}` : `launchctl kickstart -k gui/${process.getuid()}/${launchAgentLabel}`
+
+test('daemon restart with a working Node.js binary restarts exactly as before', { skip: !['darwin', 'linux'].includes(process.platform) }, async (t) => {
+  const service = await fakeServiceManager(t)
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'wa-node-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  const working = await fakeNode(dir, 'bin/node', '#!/bin/sh\necho v26.6.0\n')
+  const home = await daemonHome(t, working)
+  const before = await fs.readFile(daemonFile(home), 'utf8')
+  const result = await waAt(home, service.env, 'daemon', 'restart')
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(result.stdout.trim(), 'Daemon restarted.')
+  assert.deepEqual(await service.calls(), [restartCall])
+  assert.equal(await fs.readFile(daemonFile(home), 'utf8'), before)
+})
+
+test('daemon restart with a broken Node.js binary rewrites the daemon with the working one setup would write', { skip: !['darwin', 'linux'].includes(process.platform) }, async (t) => {
+  const service = await fakeServiceManager(t)
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'wa-node-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  const broken = await fakeNode(dir, 'Cellar/node/26.5.0/bin/node', DYLD_BROKEN_NODE)
+  const working = await fakeNode(dir, 'working/bin/node', '#!/bin/sh\necho v26.6.0\n')
+  const home = await daemonHome(t, broken)
+  const result = await waAt(home, { ...service.env, WA_DAEMON_NODE: working }, 'daemon', 'restart')
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /fails to start \(dyld\[4242\]: Library not loaded: .*\), so it was not restarted as is: rewrote the daemon with `.*working\/bin\/node` and restarted it/)
+  const rewritten = await fs.readFile(daemonFile(home), 'utf8')
+  assert.ok(rewritten.includes(working), 'the daemon file now names the working node')
+  assert.ok(!rewritten.includes(broken))
+  assert.ok(rewritten.includes(`${path.dirname(working)}:/usr/local/bin:/usr/bin:/bin`), 'and its directory in PATH')
+  const calls = await service.calls()
+  if (process.platform === 'linux') {
+    assert.deepEqual(calls, ['systemctl --user show-environment', 'systemctl --user daemon-reload', `systemctl --user enable --now ${systemdServiceName}`, restartCall])
+  } else {
+    assert.deepEqual(calls, [`launchctl bootout gui/${process.getuid()} ${daemonFile(home)}`, `launchctl bootstrap gui/${process.getuid()} ${daemonFile(home)}`])
+  }
+})
+
+test('daemon restart refuses, leaving the bridge alone, when no working Node.js binary can be written', { skip: !['darwin', 'linux'].includes(process.platform) }, async (t) => {
+  const service = await fakeServiceManager(t)
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'wa-node-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  const broken = await fakeNode(dir, 'Cellar/node/26.5.0/bin/node', DYLD_BROKEN_NODE)
+  const home = await daemonHome(t, broken)
+  const before = await fs.readFile(daemonFile(home), 'utf8')
+
+  // setup would write the same broken path
+  const same = await waAt(home, { ...service.env, WA_DAEMON_NODE: broken }, 'daemon', 'restart')
+  assert.notEqual(same.status, 0)
+  assert.match(same.stderr, /^wa: Not restarting: the daemon's Node\.js binary `.*Cellar\/node\/26\.5\.0\/bin\/node` fails to start \(dyld/m)
+  assert.match(same.stderr, /`wa setup` would write that same path: repair that Node\.js installation \(`brew reinstall node`\)/)
+  assert.match(same.stderr, /The running bridge was left alone\./)
+
+  // setup would write another binary that does not start either
+  const alsoBroken = await fakeNode(dir, 'other/bin/node', '#!/bin/sh\nexit 1\n', 0o644)
+  const other = await waAt(home, { ...service.env, WA_DAEMON_NODE: alsoBroken }, 'daemon', 'restart')
+  assert.notEqual(other.status, 0)
+  assert.match(other.stderr, /would write instead, `.*other\/bin\/node`, is not executable too/)
+
+  assert.deepEqual(await service.calls(), [], 'launchctl/systemctl were never called')
+  assert.equal(await fs.readFile(daemonFile(home), 'utf8'), before, 'the daemon file is untouched')
+})
+
+test('daemon install refuses a Node.js binary that cannot start before writing or restarting anything', { skip: !['darwin', 'linux'].includes(process.platform) }, async (t) => {
+  const service = await fakeServiceManager(t)
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'wa-node-'))
+  t.after(() => fs.rm(dir, { recursive: true, force: true }))
+  const broken = await fakeNode(dir, 'Cellar/node/26.5.0/bin/node', DYLD_BROKEN_NODE)
+  const home = await daemonHome(t)
+  const result = await waAt(home, { ...service.env, WA_DAEMON_NODE: broken }, 'daemon', 'install')
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /Not installing the daemon: the Node\.js binary it would run, `.*Cellar\/node\/26\.5\.0\/bin\/node`, fails to start \(dyld/)
+  assert.match(result.stderr, /The daemon file and any running bridge were left alone\./)
+  assert.equal(await fs.access(daemonFile(home)).then(() => true, () => false), false)
+  assert.deepEqual((await service.calls()).filter((call) => !call.endsWith('show-environment')), [])
+})
+
 test('status explains a bridge that is down because its Node.js binary cannot start', async (t) => {
   const brew = await fs.mkdtemp(path.join(os.tmpdir(), 'wa-brew-'))
   t.after(() => fs.rm(brew, { recursive: true, force: true }))
