@@ -4,7 +4,7 @@ import path from 'node:path'
 import { readIdentities, request } from './bridge-client.js'
 import { macContactsForPhones, macContactsForQuery } from './mac-contacts.js'
 import { paths } from './runtime-paths.js'
-import { isDirectChat, normalizeSearchText as normalizeText } from './search-scope.js'
+import { chatKind, isDirectChat, normalizeSearchText as normalizeText } from './search-scope.js'
 
 const { dataDir } = paths
 const aliasesPath = path.join(dataDir, 'aliases.json')
@@ -120,13 +120,18 @@ export async function cacheMatches(query) {
     .sort((left, right) => right.score - left.score || right.lastTimestamp - left.lastTimestamp)
 }
 
-export async function recentChats(limit) {
+// scope: 'all' (people and groups), 'direct' or 'group'. Status updates,
+// broadcast lists and newsletters are never listed as chats.
+export async function recentChats(limit, { scope = 'all' } = {}) {
   const identities = await readIdentities()
   const chats = identities.chats
-    .filter((chat) => isDirectChat(chat.jid))
+    .filter((chat) => {
+      const kind = chatKind(chat.jid)
+      return Boolean(kind) && (scope === 'all' || kind === scope)
+    })
     .sort((a, b) => (b.lastTimestamp || 0) - (a.lastTimestamp || 0))
     .slice(0, limit)
-  const contacts = macContactsForPhones(chats.map((chat) => phoneFromJid(chat.jid)))
+  const contacts = macContactsForPhones(chats.filter((chat) => chatKind(chat.jid) === 'direct').map((chat) => phoneFromJid(chat.jid)))
   const contactByPhone = new Map(contacts.flatMap((contact) => contact.phones.map((phone) => [phone.replace(/\D/g, ''), contact.name])))
   return { chats, contactByPhone }
 }

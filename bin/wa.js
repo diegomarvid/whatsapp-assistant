@@ -21,11 +21,13 @@ import { tryRun } from '../src/exec.js'
 import { AgentProfiles, PROVIDER_CATALOG_VERSION, PROVIDERS, ProviderDetections, formatAgentProfile, inspectPromptFile, probeProvider, providerCatalog } from '../src/agent-providers.js'
 import { validateProviderProfile } from '../src/agent-provider-runner.js'
 import { discoveryTerms, groupCandidates, loadGroupLists, printKnownGroup, saveGroupLists } from '../src/group-lists.js'
+import { formatGroupLine, groupActivityLabel, groupsMatchingTitle, loadKnownGroups, mergeGroups, sortGroupsByActivity } from '../src/group-directory.js'
 import { MEMBER_ADD_MODES, isGroupParticipantJid, isGroupPhotoFile } from '../src/group-admin.js'
 import { defaultContactPhotoPath, isContactJid } from '../src/contact-photo.js'
 import { DEFAULT_HISTORY_POLICY, MAX_RETENTION_DAYS, historyPolicyForDays, historyPolicyPath, loadHistoryPolicy, saveHistoryPolicy } from '../src/history-policy.js'
 import { launchAgentLabel } from '../src/launch-agent.js'
 import { macContactsForQuery } from '../src/mac-contacts.js'
+import { MEDIA_FETCH_LIMIT, bridgeFreshness, formatMediaReport, latestMedia, mediaReport, parseMediaArguments } from '../src/media-lookup.js'
 import { paths, projectRoot } from '../src/runtime-paths.js'
 import { PendingOutboundRequests } from '../src/pending-outbound-requests.js'
 import { consultationSmoke } from '../src/consultation-smoke.js'
@@ -80,8 +82,8 @@ function deliveryNote(result) {
   return `${delivery.fallbackFrom ? ` to ${delivery.jid} (equivalent of ${delivery.fallbackFrom}, which had no WhatsApp device)` : ''}${delivery.serverAckAt ? '; WhatsApp server ack received' : ''}`
 }
 
-function usage() {
-  console.log(`WhatsApp Assistant — bridge local de contexto reciente
+function usageText() {
+  return `WhatsApp Assistant — bridge local de contexto reciente
 
 Inicio en una instalación nueva:
   brew tap diegomarvid/tap && brew install whatsapp-assistant
@@ -120,9 +122,9 @@ Comandos:
   wa aliases
   wa alias add <alias> <phone|jid> [display name]
   wa alias remove <alias>
-  wa find <name or alias>
-  wa recent [limit]
-  wa groups list <list>
+  wa find <name or alias>           # personas, aliases y grupos por título (con su JID) del mirror
+  wa recent [limit] [--direct|--groups]   # chats directos y grupos con actividad reciente
+  wa groups list [filtro|lista] [--limit N|--all]   # sin filtro: todos los grupos conocidos
   wa groups find <list> [term...]
   wa groups inspect <group-jid> [limit]
   wa groups participants <group-jid>
@@ -145,6 +147,7 @@ Comandos:
   wa transcribe doctor               # runtime y modelos locales, sin descargar
   wa transcribe pull [modelo]        # descarga un modelo explícitamente
   wa transcribe config show|model <id>|model-path <dir>|language <code|auto>
+  wa media latest [--type audio|image|video|file|sticker] [--from me|incoming] [--since 2h|7d] [--direct|--groups] [--limit N] [--json]   # en cualquier chat
   wa audios <alias or phone> [limit]
   wa audio <alias or phone> <message-id>
   wa images <alias or phone> [limit]
@@ -185,7 +188,27 @@ Comandos:
   wa mark-read <alias or phone> <message-id|latest-incoming>   # emite read receipt explícito
   wa send-file <alias or phone> <file> [caption] [--reply-to <id|latest-incoming>]
   wa send-image|send-video <alias or phone> <file> [caption] [--mention <contacto> ...] [--reply-to <id|latest-incoming>]
-  wa send-audio <alias or phone> <file> [--voice] [--reply-to <id|latest-incoming>]`)
+  wa send-audio <alias or phone> <file> [--voice] [--reply-to <id|latest-incoming>]`
+}
+
+function usage() {
+  console.log(usageText())
+}
+
+// The lines of the global usage that document one command family. An
+// incomplete or unknown subcommand answers with these few lines (and a
+// non-zero exit) instead of the whole help, so an agent sees what to fix.
+function commandUsage(command) {
+  return usageText().split('\n').filter((line) => {
+    const match = line.match(/^\s+wa (\S+)/)
+    return Boolean(match) && match[1].split('|').includes(command)
+  }).map((line) => `  ${line.trim()}`)
+}
+
+function usageError(command) {
+  const lines = commandUsage(command)
+  if (!lines.length) throw new Error(`Comando desconocido: ${command}. Ver: wa help commands`)
+  throw new Error(`uso de wa ${command}:\n${lines.join('\n')}\nMás: wa help commands`)
 }
 
 function help(topic) {
@@ -196,6 +219,14 @@ Elegí el comando según la situación:
 
   “¿Cuál es el chat correcto de Tomi?”
     wa find "Tomi"
+
+  “Mandé algo a Data, un grupo.” (grupos por título, con su JID)
+    wa find "Data"                              # grupos con actividad en el mirror
+    wa groups list data                         # todos los grupos de la cuenta, también los inactivos
+
+  “Te mandé un audio” (sin decir el chat)
+    wa media latest --type audio --from me     # --from incoming si te lo mandaron
+    # la respuesta trae chat, JID, ID y el comando exacto: wa audio <jid> <id> o wa transcribe <jid> <id>
 
   “¿Qué fue lo último que me mandó?”
     wa latest-incoming tomi --ids
@@ -230,6 +261,10 @@ Elegí el comando según la situación:
   “Hay un audio, imagen o documento que necesito entender.”
     wa audios|images|files tomi
     wa audio|image|file tomi <message-id>
+    wa media latest --type image                # si no sabés en qué chat está
+
+  “¿Con quién hablé hoy?”
+    wa recent 20                                # directos y grupos; --direct o --groups para filtrar
 
   “¿WhatsApp reportó entrega, lectura o reacción?”
     wa delivery tomi <message-id>
@@ -262,9 +297,10 @@ Identidad y descubrimiento:
   wa aliases                        — Ver aliases privados ya guardados.
   wa alias add <alias> <phone|jid>  — Guardar una relación estable nombre ↔ teléfono (o el …@lid de wa find).
   wa alias remove <alias>           — Borrar un alias guardado.
-  wa find <nombre>                  — Resolver alias, WhatsApp, LID y Contactos antes de leer.
-  wa recent [limit]                 — Ver chats directos con actividad reciente.
-  wa groups list|find|inspect|add   — Descubrir y confirmar grupos sin adivinarlos.
+  wa find <nombre>                  — Resolver alias, WhatsApp, LID, grupos por título y Contactos antes de leer.
+  wa recent [limit]                 — Ver chats con actividad reciente, directos y grupos (--direct o --groups para filtrar).
+  wa groups list [filtro]           — Todos los grupos conocidos con JID y última actividad; con texto, filtra por título.
+  wa groups find|inspect|add        — Descubrir y confirmar grupos de una lista privada sin adivinarlos.
   wa groups participants <jid>      — Ver participantes, con su nombre si se conoce, antes de mencionar a alguien.
   wa contacts photo <contacto>      — Bajar su foto de perfil (si su privacidad la deja ver) e imprimir el path.
 
@@ -292,6 +328,7 @@ Hechos estructurados reportados por WhatsApp:
   wa locations / wa contacts        — Ubicaciones o contactos compartidos guardados.
 
 Media:
+  wa media latest [--type audio] [--from me]         — El adjunto más nuevo en cualquier chat, con el comando para bajarlo.
   wa audios|images|videos|stickers|files <contacto>  — Listar adjuntos e IDs disponibles.
   wa audio|image|video|sticker|file <contacto> <id>  — Descargar sólo el adjunto elegido.
   wa transcribe <contacto> latest   — Transcribir localmente el audio seleccionado.
@@ -414,7 +451,7 @@ Herramientas internas del agente (sólo con el permiso efímero de su corrida):
 Guías: docs/autonomous-conversations.md y docs/draft-review.md. automation forward fue retirado.`,
     agents: `Perfiles de proveedores de IA:\n  Claude: wa agents profile set seguimiento --provider claude --model opus --effort xhigh --prompt-file /ruta/absoluta/prompt.md\n  Código acotado: wa agents profile set nelcor --provider claude --model opus --effort medium --prompt-file /ruta/prompt.md --workspace /ruta/absoluta/repo\n  Codex:  wa agents profile set seguimiento-codex --provider codex --model gpt-5.6-luna --reasoning-effort max --prompt-file /ruta/absoluta/prompt.md\n  wa agents profile list\n  wa agents profile show seguimiento\n  wa agents doctor seguimiento       # binario, versión y flags reales; no consume tokens\n  wa agents validate seguimiento     # prueba mínima neutra; sí puede consumir el proveedor\n  wa agents validate seguimiento --with-prompt  # prueba explícita incluyendo el prompt real\n\nEstos comandos no crean reglas ni envían WhatsApps. El catálogo trae aliases útiles pero no bloquea modelos nuevos o IDs exactos: un perfil acepta el identificador que escribas. En Codex, “Luna Max” significa \`--model gpt-5.6-luna --reasoning-effort max\`. \`doctor\` detecta cambios del binario y \`validate\` prueba el proveedor, autenticación, modelo y flags elegidos. Claude usa \`--effort\`; Codex usa \`--reasoning-effort\`, que se traduce a su configuración \`model_reasoning_effort\`. \`--workspace\` agrega edición y Bash únicamente dentro de ese directorio local; sin él el agente queda WhatsApp-only. Los prompts se guardan como archivo privado referenciado por ruta, con huella y permisos seguros. Para una automatización, el prompt no devuelve una acción estructurada: usa el CLI \`wa\` directamente dentro del scope autorizado.`,
     data: `Disponibilidad de datos (leer antes de sacar conclusiones):\n\nVentana y sincronización:\n  - El default local es 7 días; ver o cambiar la ventana con wa history-policy show|set <days|all>.\n  - Más de 7 días pide full-history a WhatsApp con perfil desktop. El proveedor decide cuánto entrega y puede limitarlo o fallar; no es un archivo garantizado.\n  - wa backfill le pide al teléfono, sin QR, los mensajes anteriores de cada chat hasta cubrir la ventana y el reenvío de mensajes que llegaron sin poder descifrarse. Necesita el teléfono prendido; el teléfono decide qué devuelve.\n  - Usar wa coverage <contacto> antes de decir que “último” está actualizado.\n\nSe puede consultar de antes de instalar, sólo si WhatsApp lo incluyó en el sync y permanece dentro de la ventana configurada:\n  - texto, hora, remitente, citas, tipo de mensaje y adjuntos disponibles;\n  - el contenido actual de mensajes editados o efímeros que haya llegado en el sync;\n  - reacciones o receipts únicamente si llegaron dentro de ese mensaje sincronizado.\n\nNo se puede reconstruir retroactivamente:\n  - historial que WhatsApp no devolvió, ni el texto original de una edición;\n  - quién leyó, entregó o reaccionó antes de que el bridge recibiera ese dato;\n  - votos de encuestas anteriores si no se observó su clave y su actualización;\n  - cambios de grupo, llamadas perdidas, borrados y la secuencia histórica de eventos previos.\n\nDesde que el bridge está conectado y sano:\n  - entran mensajes nuevos, cambios de edición/borrado y adjuntos de la ventana;\n  - se guardan receipts, delivery, reacciones, votos de encuestas, llamadas y eventos de grupo que WhatsApp entregue;\n  - cada mensaje nuevo incluye preview factual de link, cita, menciones, forwarding y metadatos de media cuando WhatsApp los trae;\n  - estas señales siguen siendo reportes de WhatsApp, no prueba de intención humana.\n\nLímites que nunca se infieren:\n  - sin read receipt no significa “no lo vio” ni “me está ignorando”;\n  - receipts individuales de grupo aplican a mensajes propios;\n  - mensajes view-once no se exponen ni descargan;\n  - canales/newsletters, comunidades y estados no se espejan: sólo chats directos y grupos.\n\nComandos útiles: wa history-policy show, wa coverage <contacto>, wa history <contacto> 20 --ids, wa message <contacto> <id>.`,
-    media: `Adjuntos:\n  wa audios contacto / wa audio contacto <message-id>\n  wa images contacto / wa image contacto <message-id>\n  wa videos contacto / wa video contacto <message-id>\n  wa stickers contacto / wa sticker contacto <message-id>\n  wa files contacto / wa file contacto <message-id>\n  wa contacts photo contacto [--out /ruta/foto.jpg]   # foto de perfil actual\n  wa send-image contacto /ruta/foto.jpg [caption]\n  wa send-video contacto /ruta/video.mp4 [caption]\n  wa send-audio contacto /ruta/audio.ogg [--voice]\n\nEl CLI descarga sólo el adjunto seleccionado y devuelve un path absoluto para que la IA lo abra con sus propias capacidades. La transcripción es opcional y local; nunca descarga un modelo sin aprobación explícita.`,
+    media: `Adjuntos:\n  wa media latest --type audio --from me   # el más nuevo en cualquier chat; trae el comando para bajarlo\n  wa audios contacto / wa audio contacto <message-id>\n  wa images contacto / wa image contacto <message-id>\n  wa videos contacto / wa video contacto <message-id>\n  wa stickers contacto / wa sticker contacto <message-id>\n  wa files contacto / wa file contacto <message-id>\n  wa contacts photo contacto [--out /ruta/foto.jpg]   # foto de perfil actual\n  wa send-image contacto /ruta/foto.jpg [caption]\n  wa send-video contacto /ruta/video.mp4 [caption]\n  wa send-audio contacto /ruta/audio.ogg [--voice]\n\nEl CLI descarga sólo el adjunto seleccionado y devuelve un path absoluto para que la IA lo abra con sus propias capacidades. wa media latest revisa todos los chats de la ventana (por defecto 7 días; --since para cambiarla), del más activo al menos, y avisa si la cobertura no es fresh. Sin --type busca audio, imagen, video y archivo; los stickers sólo con --type sticker. La transcripción es opcional y local; nunca descarga un modelo sin aprobación explícita.`,
     daemon: `Servicio local:\n  wa daemon status\n  wa daemon restart\n  wa doctor\n\nEn macOS, setup instala un LaunchAgent. En Linux con systemd, instala un servicio de usuario. En ambos casos, mantenerlo activo permite recibir eventos nuevos. Un restart normal conserva auth y no necesita QR. Después de reiniciar, verificar healthy: true en wa status (connection: open sola no prueba que entren mensajes; linkHealth.reasons dice qué falta).\n\nEn un VPS Linux, habilitá linger una vez para que sobreviva al logout y reboot:\n  sudo loginctl enable-linger "$USER"\n\nNo ejecutar wa con sudo: el daemon debe correr con el mismo usuario que escaneó el QR.`,
     privacy: `Privacidad y límites:\n  - API sólo en 127.0.0.1.\n  - Retención default: 7 días; una ventana mayor requiere una elección explícita con wa history-policy.\n  - auth, SQLite, token y aliases no entran a Git ni Homebrew.\n  - No resetear auth ni pedir QR por un mensaje aparentemente viejo: usar doctor, status y coverage primero.`,
   }
@@ -461,9 +498,9 @@ async function chooseHistoryPolicyForSetup() {
 async function historyPolicyCommand(args) {
   const action = args[0] || 'show'
   if (action === 'show') return console.log(JSON.stringify(historyPolicyReport(await loadHistoryPolicy(dataDir), { configured: await hasHistoryPolicy() }), null, 2))
-  if (action !== 'set') return usage()
+  if (action !== 'set') return usageError('history-policy')
   const requested = args[1]?.toLocaleLowerCase()
-  if (!requested) return usage()
+  if (!requested) return usageError('history-policy')
   const policy = historyPolicyForDays(requested === 'all' ? MAX_RETENTION_DAYS : requested)
   await saveHistoryPolicy(dataDir, policy)
   console.log(JSON.stringify(historyPolicyReport(policy), null, 2))
@@ -595,7 +632,7 @@ async function setup() {
 }
 
 async function migrateState(sourceRoot) {
-  if (!sourceRoot) return usage()
+  if (!sourceRoot) return usageError('migrate-state')
   const source = path.resolve(sourceRoot)
   if (source === stateRoot) throw new Error('The source is already the active WhatsApp Assistant state directory.')
   const sourceAuth = path.join(source, 'auth')
@@ -751,7 +788,7 @@ async function agentsCommand(args) {
     }
     if (profileAction === 'show') {
       const name = args.shift()
-      if (!name) return usage()
+      if (!name) return usageError('agents')
       assertNoArguments(args, 'wa agents profile show')
       const profile = await agentProfiles.get(name)
       if (!profile) throw new Error(`Unknown AI profile: ${name}`)
@@ -759,14 +796,14 @@ async function agentsCommand(args) {
     }
     if (profileAction === 'remove') {
       const name = args.shift()
-      if (!name) return usage()
+      if (!name) return usageError('agents')
       assertNoArguments(args, 'wa agents profile remove')
       const profile = await agentProfiles.remove(name)
       return console.log(`Removed AI profile ${profile.name}. No WhatsApp rule was changed.`)
     }
     if (profileAction === 'set') {
       const name = args.shift()
-      if (!name) return usage()
+      if (!name) return usageError('agents')
       const provider = extractOption(args, '--provider')
       const model = extractOption(args, '--model')
       const effort = extractOption(args, '--effort')
@@ -780,7 +817,7 @@ async function agentsCommand(args) {
       const profile = await agentProfiles.set({ name, ...(provider ? { provider } : {}), ...(model ? { model } : {}), ...(clearEffort ? { effort: null, reasoningEffort: null } : effort ? { effort } : reasoningEffort ? { reasoningEffort } : {}), ...(promptFile ? { promptFile } : {}), ...(workspace ? { workspace } : {}), ...(timeoutMs ? { timeoutMs } : {}) })
       return console.log(`${profile.name} configured — ${profile.provider}/${profile.model}${profile.effort ? ` (effort ${profile.effort})` : ''}${profile.reasoningEffort ? ` (reasoning ${profile.reasoningEffort})` : ''}. Run \`wa agents doctor ${profile.name}\` before enabling a future rule.`)
     }
-    return usage()
+    return usageError('agents')
   }
   if (action === 'doctor') {
     const target = args.shift() || null
@@ -789,7 +826,7 @@ async function agentsCommand(args) {
   }
   if (action === 'validate') {
     const name = args.shift()
-    if (!name) return usage()
+    if (!name) return usageError('agents')
     const withPrompt = args.includes('--with-prompt')
     if (withPrompt) args.splice(args.indexOf('--with-prompt'), 1)
     assertNoArguments(args, 'wa agents validate')
@@ -807,7 +844,7 @@ async function agentsCommand(args) {
     console.log(JSON.stringify({ profile: profile.name, provider: profile.provider, model: profile.model, effort: profile.effort, reasoningEffort: profile.reasoningEffort, prompt, validatedAt: new Date().toISOString(), ...result, nextStep: result.ok ? 'Provider profile is usable. No WhatsApp rule or automatic invocation was enabled.' : 'Fix the classified issue and explicitly validate again.' }, null, 2))
     return
   }
-  return usage()
+  return usageError('agents')
 }
 
 async function automationCommand(args) {
@@ -937,7 +974,7 @@ async function automationCommand(args) {
   if (kind === 'forward') {
     throw new Error('`wa automation forward` was retired and is not executed. Use `wa automation prompt` so the configured AI prompt itself reads and sends with `wa`.')
   }
-  if (kind !== 'prompt') return usage()
+  if (kind !== 'prompt') return usageError('automation')
   if (action === 'review-expiry') {
     const name = args.shift()
     const days = Number(extractOption(args, '--days'))
@@ -1106,7 +1143,7 @@ async function automationCommand(args) {
   }
   if (['show', 'pause', 'resume', 'remove'].includes(action)) {
     const name = args.shift()
-    if (!name) return usage()
+    if (!name) return usageError('automation')
     const asJson = args.includes('--json')
     if (asJson) args.splice(args.indexOf('--json'), 1)
     assertNoArguments(args, `wa automation prompt ${action}`)
@@ -1123,12 +1160,12 @@ async function automationCommand(args) {
     const rule = await promptAutomations.setStatus(name, status)
     return console.log(`Prompt automation ${rule.name} is ${rule.status}.`)
   }
-  return usage()
+  return usageError('automation')
 }
 
 async function scheduleAddCommand(args) {
   const { at, target, text, ifNoReply, ifNoReplyFrom } = parseScheduleAdd(args)
-  if (!at || !target || !text) return usage()
+  if (!at || !target || !text) return usageError('schedule')
   const contact = await resolve(target)
   // Only a real phone JID is kept as the re-resolvable identity; a LID or
   // group is stored as is and never re-encoded as a phone number.
@@ -1193,7 +1230,7 @@ async function scheduleAlertsCommand(args) {
     const channel = await deliveryAlerts.notify({ id: '00000000000000000000000000000000', target: 'prueba', status: 'failed', lastError: 'Alerta de prueba; no se envió nada por WhatsApp.', dueAt: new Date().toISOString(), attempts: 0 })
     return console.log(`Alerta de prueba enviada por: ${channel}.`)
   }
-  return usage()
+  return usageError('schedule')
 }
 
 async function main() {
@@ -1239,7 +1276,7 @@ async function main() {
     }
     if (action === 'alerts') return scheduleAlertsCommand(args)
     if (action === 'add') return scheduleAddCommand(args)
-    return usage()
+    return usageError(command)
   }
   if (command === 'automation') return automationCommand(args)
   if (command === 'agents') return agentsCommand(args)
@@ -1254,7 +1291,7 @@ async function main() {
     if (action === 'status') return daemonStatus()
     if (action === 'restart') { await restartDaemon(); return console.log('Daemon restarted.') }
     if (action === 'uninstall') { await uninstallDaemon(); return console.log('Daemon removed. Private state was preserved.') }
-    return usage()
+    return usageError(command)
   }
   if (command === 'status') return console.log(JSON.stringify(await request('/health'), null, 2))
   if (command === 'aliases') {
@@ -1266,7 +1303,7 @@ async function main() {
   }
   if (command === 'alias' && args[0] === 'add') {
     const [_, alias, target, ...name] = args
-    if (!alias || !target) return usage()
+    if (!alias || !target) return usageError(command)
     const identity = aliasIdentity(target)
     const aliases = await loadAliases()
     const key = alias.toLocaleLowerCase()
@@ -1276,7 +1313,7 @@ async function main() {
   }
   if (command === 'alias' && ['remove', 'rm'].includes(args[0])) {
     const alias = args[1]
-    if (!alias) return usage()
+    if (!alias) return usageError(command)
     const aliases = await loadAliases()
     const key = alias.toLocaleLowerCase()
     if (!aliases[key]) throw new Error(`No hay un alias “${key}”. Mirá los guardados con: wa aliases`)
@@ -1286,30 +1323,61 @@ async function main() {
   }
   if (command === 'find') {
     const query = args.join(' ').trim()
-    if (!query) return usage()
+    if (!query) return usageError(command)
     const aliases = await loadAliases()
     const aliasHits = Object.entries(aliases).filter(([alias, item]) => `${alias} ${item.name || ''} ${item.phone || ''} ${item.jid || ''}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()))
-    const chatHits = await cacheMatches(query)
+    // Groups come from the local mirror: asking WhatsApp for every group and
+    // participant on each lookup would be slow and heavy. wa groups list
+    // <texto> also covers groups with no mirrored activity.
+    const [chatHits, identities] = await Promise.all([cacheMatches(query), readIdentities()])
+    const groupHits = groupsMatchingTitle(query, mergeGroups(null, identities.chats))
     const contactHits = macContactsForQuery(query)
-    for (const [alias, item] of aliasHits) console.log(`alias: ${alias} → ${item.name || aliasAddress(item)} (${aliasAddress(item)})`)
-    for (const chat of chatHits) {
-      const identity = chat.matchingName || chat.name || 'sin nombre'
-      const evidence = chat.matchingName
-        ? `coincide con nombre de WhatsApp; ${chat.messageCount} mensajes recientes`
-        : `menciona “${chat.matchingText.slice(0, 90)}”; ${chat.messageCount} mensajes recientes`
-      console.log(`WhatsApp: ${identity} (${chat.jid}) — ${evidence}`)
+    for (const [alias, item] of aliasHits) console.log(`alias: ${alias} → ${item.name || aliasAddress(item)} (${aliasAddress(item)})${item.jid?.endsWith('@g.us') ? ' · grupo' : ''}`)
+    // Names and group titles first (exact before partial, then by activity);
+    // chats that only mention the term in a message come after them.
+    const named = [
+      ...chatHits.filter((chat) => chat.matchingName).map((chat) => ({ ...chat, group: false })),
+      ...groupHits.map((group) => ({ ...group, group: true })),
+    ].sort((left, right) => right.score - left.score || (right.lastTimestamp || 0) - (left.lastTimestamp || 0))
+    for (const hit of named) {
+      if (!hit.group) {
+        console.log(`WhatsApp: ${hit.matchingName} (${hit.jid}) — coincide con nombre de WhatsApp; ${hit.messageCount} mensajes recientes`)
+        continue
+      }
+      const evidence = [
+        hit.matchedPreviousTitle ? `coincide con un título anterior (${hit.mirrorName})` : 'coincide con el título',
+        hit.messageCount ? `${hit.messageCount} mensajes recientes` : null,
+        `última actividad: ${groupActivityLabel(hit)}`,
+      ].filter(Boolean).join('; ')
+      console.log(`grupo: ${hit.subject || 'sin título'} (${hit.jid}) — ${evidence}`)
+    }
+    for (const chat of chatHits.filter((item) => !item.matchingName)) {
+      console.log(`WhatsApp: ${chat.name || 'sin nombre'} (${chat.jid}) — menciona “${chat.matchingText.slice(0, 90)}”; ${chat.messageCount} mensajes recientes`)
     }
     for (const contact of contactHits) console.log(`contacto: ${contact.name} (${contact.phones.join(', ')})`)
-    if (!aliasHits.length && !chatHits.length && !contactHits.length) console.log('Sin coincidencias.')
+    if (!aliasHits.length && !chatHits.length && !groupHits.length && !contactHits.length) console.log('Sin coincidencias.')
     return
   }
   if (command === 'recent') {
-    const limit = Math.min(Math.max(Number.parseInt(args[0] || '20', 10) || 20, 1), 50)
-    const { chats, contactByPhone } = await recentChats(limit)
+    // Like WhatsApp's own chat list: people and groups together, unless
+    // --direct or --groups narrows it (same flags as search-all).
+    let scope = 'all'
+    let limit = 20
+    for (const option of args) {
+      if (option === '--direct') scope = 'direct'
+      else if (option === '--groups') scope = 'group'
+      else if (/^\d+$/.test(option)) limit = Math.min(Math.max(Number.parseInt(option, 10), 1), 50)
+      else return usageError(command)
+    }
+    const { chats, contactByPhone } = await recentChats(limit, { scope })
     const aliases = await loadAliases()
     const aliasByPhone = new Map(Object.values(aliases).filter((item) => item.phone).map((item) => [item.phone, item.name || item.phone]))
     const aliasByJid = new Map(Object.values(aliases).filter((item) => item.jid).map((item) => [item.jid, item.name || aliasAddress(item)]))
     for (const chat of chats) {
+      if (chat.jid.endsWith('@g.us')) {
+        console.log(`${formatTime(chat.lastTimestamp)} — ${aliasByJid.get(chat.jid) || chat.name || 'sin título'} (${chat.jid}) · grupo`)
+        continue
+      }
       const phone = phoneFromJid(chat.jid)
       const name = aliasByJid.get(chat.jid) || aliasByPhone.get(phone) || chat.name || contactByPhone.get(phone) || 'sin nombre'
       console.log(`${formatTime(chat.lastTimestamp)} — ${name} (${phone || chat.jid})`)
@@ -1384,11 +1452,40 @@ async function main() {
       }
       return console.log(`Foto actualizada: ${group.subject || jid} (${jid})`)
     }
-    if (!action || !['list', 'find', 'inspect', 'add'].includes(action)) return usage()
+    if (!action || !['list', 'find', 'inspect', 'add'].includes(action)) return usageError(command)
+    if (action === 'list') {
+      let limit = 50
+      const words = []
+      while (args.length) {
+        const option = args.shift()
+        if (option === '--all') limit = Infinity
+        else if (option === '--limit') {
+          limit = Number.parseInt(args.shift() || '', 10)
+          if (!Number.isFinite(limit) || limit < 1) throw new Error('--limit must be a positive number.')
+        } else if (option.startsWith('--')) return usageError(command)
+        else words.push(option)
+      }
+      const filter = words.join(' ').trim()
+      // A saved list keeps its meaning: `wa groups list maspeak` prints the
+      // confirmed groups of that private list, as before.
+      const savedList = filter ? (await loadGroupLists()).lists[filter.toLocaleLowerCase()] : null
+      if (savedList) {
+        if (!savedList.groups?.length) return console.log(`No hay grupos guardados para ${filter.toLocaleLowerCase()}.`)
+        savedList.groups.forEach(printKnownGroup)
+        return
+      }
+      const directory = await loadKnownGroups()
+      const groups = filter ? groupsMatchingTitle(filter, directory.groups) : sortGroupsByActivity(directory.groups)
+      if (directory.liveError) console.log(`(Sólo grupos con actividad en el mirror; WhatsApp no devolvió la lista actual: ${directory.liveError})`)
+      if (!groups.length) return console.log(filter ? `No hay grupos con «${filter}» en el título ni una lista guardada con ese nombre.` : 'No hay grupos conocidos.')
+      for (const group of groups.slice(0, limit)) console.log(formatGroupLine(group))
+      if (groups.length > limit) console.log(`… y ${groups.length - limit} más. Filtrá por título (wa groups list <texto>) o usá --all.`)
+      return
+    }
     if (action === 'inspect') {
       const jid = args.shift()
       const limit = Math.min(Math.max(Number.parseInt(args[0] || '12', 10) || 12, 1), 50)
-      if (!jid) return usage()
+      if (!jid) return usageError(command)
       const [groups, { messages: groupMessages }] = await Promise.all([whatsappGroups(), request(`/messages?jid=${encodeURIComponent(jid)}&limit=200`)])
       const group = groups.find((item) => item.jid === jid)
       if (!group) throw new Error(`Unknown WhatsApp group: ${jid}`)
@@ -1402,14 +1499,9 @@ async function main() {
       return
     }
     const listName = args.shift()?.toLocaleLowerCase()
-    if (!listName) return usage()
+    if (!listName) return usageError(command)
     const groupLists = await loadGroupLists()
     const list = groupLists.lists[listName] || { terms: [listName], groups: [] }
-    if (action === 'list') {
-      if (!list.groups.length) return console.log(`No hay grupos guardados para ${listName}.`)
-      list.groups.forEach(printKnownGroup)
-      return
-    }
     const groups = await whatsappGroups()
     if (action === 'add') {
       const jid = args.shift()
@@ -1444,11 +1536,30 @@ async function main() {
     if (!list.groups.length && !newCandidates.length) console.log(`No encontré grupos candidatos para ${listName}.`)
     return
   }
+  if (command === 'media') {
+    if (args.shift() !== 'latest') return usageError(command)
+    const nowSeconds = Math.floor(Date.now() / 1000)
+    const options = parseMediaArguments(args, { nowSeconds })
+    const [identities, health] = await Promise.all([readIdentities(), request('/health')])
+    const result = await latestMedia({
+      chats: identities.chats,
+      fetchMessages: async (jid, since) => (await request(`/messages?jid=${encodeURIComponent(jid)}&since=${since}&limit=${MEDIA_FETCH_LIMIT}`, { timeoutMs: 15_000 })).messages,
+      kinds: options.kinds,
+      from: options.from,
+      scope: options.scope,
+      since: options.since,
+      limit: options.limit,
+    })
+    const resultChats = [...new Set(result.media.map(({ message }) => message.jid))]
+    const coverageByJid = new Map(await Promise.all(resultChats.map(async (jid) => [jid, await request(`/coverage?jid=${encodeURIComponent(jid)}`)])))
+    const report = mediaReport({ result, options, identities, coverageByJid, bridge: bridgeFreshness(health), nowSeconds })
+    return console.log(options.json ? JSON.stringify(report, null, 2) : formatMediaReport(report))
+  }
   if (command === 'send') {
     const target = args.shift()
     const { values, mentions } = await splitMentions(args)
     const text = values.join(' ').trim()
-    if (!target || !text) return usage()
+    if (!target || !text) return usageError(command)
     const contact = await resolve(target)
     ensureMentionsAreForGroup(contact.jid, mentions)
     const result = await sendOnce(
@@ -1461,7 +1572,7 @@ async function main() {
     const target = args.shift()
     const selector = args.shift()
     const text = args.join(' ').trim()
-    if (!target || !selector || !text) return usage()
+    if (!target || !selector || !text) return usageError(command)
     const contact = await resolve(target)
     const quoted = await resolveMessageSelector(contact, selector)
     const result = await sendOnce(
@@ -1473,7 +1584,7 @@ async function main() {
   if (command === 'send-file') {
     const target = args.shift()
     const filePath = args.shift()
-    if (!target || !filePath) return usage()
+    if (!target || !filePath) return usageError(command)
     const replySelector = extractOption(args, '--reply-to')
     const caption = args.join(' ').trim()
     const file = path.resolve(filePath)
@@ -1490,7 +1601,7 @@ async function main() {
   if (command === 'send-image' || command === 'send-video' || command === 'send-audio') {
     const target = args.shift()
     const filePath = args.shift()
-    if (!target || !filePath) return usage()
+    if (!target || !filePath) return usageError(command)
     const replySelector = extractOption(args, '--reply-to')
     const { values, mentions } = await splitMentions(args)
     const voiceIndex = values.indexOf('--voice')
@@ -1515,7 +1626,7 @@ async function main() {
     const target = args.shift()
     const messageId = args.shift()
     const text = args.join(' ').trim()
-    if (!target || !messageId || !text) return usage()
+    if (!target || !messageId || !text) return usageError(command)
     const contact = await resolve(target)
     const message = await resolveMessageSelector(contact, messageId, { ownOnly: true })
     await editMessage(contact.jid, message.id, text)
@@ -1524,7 +1635,7 @@ async function main() {
   if (command === 'unsend') {
     const target = args.shift()
     const selector = args.shift()
-    if (!target || !selector) return usage()
+    if (!target || !selector) return usageError(command)
     const contact = await resolve(target)
     const message = await resolveMessageSelector(contact, selector, { ownOnly: true })
     await revokeMessage(contact.jid, message.id)
@@ -1533,7 +1644,7 @@ async function main() {
   if (command === 'mark-read') {
     const target = args.shift()
     const selector = args.shift()
-    if (!target || !selector) return usage()
+    if (!target || !selector) return usageError(command)
     const contact = await resolve(target)
     const message = await resolveMessageSelector(contact, selector, { incomingOnly: true })
     await markMessageRead(contact.jid, message.id)
@@ -1541,7 +1652,7 @@ async function main() {
   }
   if (command === 'review') {
     const target = args.shift()
-    if (!target) return usage()
+    if (!target) return usageError(command)
     const options = parseReviewArguments(args)
     const contact = await resolve(target)
     const coverage = await requireFreshCoverage(contact)
@@ -1637,7 +1748,7 @@ async function main() {
   }
   if (command === 'search-all' || command === 'search') {
     const target = command === 'search' ? args.shift() : null
-    if (command === 'search' && !target) return usage()
+    if (command === 'search' && !target) return usageError(command)
     const options = parseSearchArguments(args, { allowChat: command === 'search-all' })
     const chatTarget = target || options.chat
     const contact = chatTarget ? await resolve(chatTarget) : null
@@ -1675,7 +1786,7 @@ async function main() {
   }
   if (command === 'history') {
     const target = args.shift()
-    if (!target) return usage()
+    if (!target) return usageError(command)
     const contact = await resolve(target)
     let limit = 20
     let ids = false
@@ -1754,10 +1865,13 @@ async function main() {
   }
   if (command === 'latest' || command === 'latest-incoming' || command === 'coverage' || command === 'transcribe' || command === 'audios' || command === 'audio' || command === 'images' || command === 'image' || command === 'videos' || command === 'video' || command === 'stickers' || command === 'sticker' || command === 'files' || command === 'file' || command === 'locations' || command === 'contacts' || command === 'polls' || command === 'poll' || command === 'calls' || command === 'links' || command === 'group-events' || command === 'message' || command === 'delivery' || command === 'receipts' || command === 'unread-by' || command === 'reactions' || command === 'react') {
     const target = args.shift()
-    if (!target) return usage()
+    if (!target) return usageError(command)
     const contact = await resolve(target)
     const { messages } = await request(`/messages?jid=${encodeURIComponent(contact.jid)}&limit=200`)
     const identities = ['polls', 'poll', 'receipts', 'unread-by', 'reactions'].includes(command) ? await readIdentities() : null
+    // The bridge returns both aliases of a direct chat (current LID and phone
+    // JID), but finds a stored attachment only under the chat it arrived in.
+    const storedChat = (messageId) => messages.find((message) => message.id === messageId)?.jid || contact.jid
     if (command === 'coverage') {
       const coverage = await request(`/coverage?jid=${encodeURIComponent(contact.jid)}`)
       console.log(JSON.stringify({ chat: contact.name || target, ...coverage }, null, 2))
@@ -1771,9 +1885,13 @@ async function main() {
     }
     if (command === 'transcribe' || command === 'audio') {
       const audioId = args[0] || 'latest'
-      const audio = audioId === 'latest' ? messages.find((message) => message.type === 'audioMessage') : messages.find((message) => message.type === 'audioMessage' && message.id === audioId)
+      // An explicit ID older than the last 200 messages (a busy group, or an
+      // ID from wa media latest) is still asked for: the bridge checks it.
+      const audio = audioId === 'latest'
+        ? messages.find((message) => message.type === 'audioMessage')
+        : messages.find((message) => message.type === 'audioMessage' && message.id === audioId) || { id: audioId, jid: contact.jid }
       if (!audio) return console.log('No hay un audio cacheado para este chat.')
-      const { audio: downloaded } = await downloadAudio(contact.jid, audio.id)
+      const { audio: downloaded } = await downloadAudio(storedChat(audio.id), audio.id)
       if (command === 'audio') return console.log(downloaded.path)
       console.log(await transcribe(downloaded.path))
       return
@@ -1797,8 +1915,8 @@ async function main() {
     }
     if (command === 'image') {
       const messageId = args.shift()
-      if (!messageId) return usage()
-      const { image } = await downloadImage(contact.jid, messageId)
+      if (!messageId) return usageError(command)
+      const { image } = await downloadImage(storedChat(messageId), messageId)
       return console.log(image.path)
     }
     if (command === 'videos' || command === 'video') {
@@ -1810,8 +1928,8 @@ async function main() {
         return
       }
       const messageId = args.shift()
-      if (!messageId) return usage()
-      const { video } = await downloadVideo(contact.jid, messageId)
+      if (!messageId) return usageError(command)
+      const { video } = await downloadVideo(storedChat(messageId), messageId)
       return console.log(video.path)
     }
     if (command === 'stickers' || command === 'sticker') {
@@ -1823,8 +1941,8 @@ async function main() {
         return
       }
       const messageId = args.shift()
-      if (!messageId) return usage()
-      const { sticker } = await downloadSticker(contact.jid, messageId)
+      if (!messageId) return usageError(command)
+      const { sticker } = await downloadSticker(storedChat(messageId), messageId)
       return console.log(sticker.path)
     }
     if (command === 'files' || command === 'file') {
@@ -1836,8 +1954,8 @@ async function main() {
         return
       }
       const messageId = args.shift()
-      if (!messageId) return usage()
-      const { document } = await downloadDocument(contact.jid, messageId)
+      if (!messageId) return usageError(command)
+      const { document } = await downloadDocument(storedChat(messageId), messageId)
       return console.log(document.path)
     }
     if (command === 'links') {
@@ -1884,7 +2002,7 @@ async function main() {
     }
     if (command === 'message' || command === 'delivery' || command === 'receipts' || command === 'unread-by' || command === 'reactions' || command === 'poll') {
       const messageId = args.shift()
-      if (!messageId) return usage()
+      if (!messageId) return usageError(command)
       const message = messages.find((item) => item.id === messageId)
       if (!message) throw new Error(`No matching message found: ${messageId}`)
       if (command === 'delivery') return console.log(JSON.stringify({ id: message.id, fromMe: message.fromMe, status: message.status, statusAt: message.statusAt }, null, 2))
@@ -1907,13 +2025,13 @@ async function main() {
     }
     if (command === 'react') {
       const selector = args.shift(); const emoji = args.shift()
-      if (!selector || !emoji) return usage()
+      if (!selector || !emoji) return usageError(command)
       const message = await resolveMessageSelector(contact, selector)
       await reactToMessage(contact.jid, message.id, emoji)
       return console.log('Reaction sent.')
     }
   }
-  usage()
+  usageError(command)
 }
 
 main().catch((error) => {

@@ -35,7 +35,22 @@ test('AI help maps common situations to a safe executable workflow', () => {
   assert.match(result.stdout, /wa review tomi --date today/)
   assert.match(result.stdout, /--start 09:00 --end 11:00/)
   assert.match(result.stdout, /wa search-all "Oracle"/)
+  assert.match(result.stdout, /“Te mandé un audio” \(sin decir el chat\)\n {4}wa media latest --type audio --from me/)
+  assert.match(result.stdout, /un grupo\.” \(grupos por título, con su JID\)\n {4}wa find "Data" .*\n {4}wa groups list data .*también los inactivos/)
   assert.match(result.stdout, /Nunca enviar, responder, reaccionar/)
+})
+
+test('help lists the cross-chat media lookup and group listing everywhere an AI looks', () => {
+  const usage = spawnSync(process.execPath, [cli, '--help'], { encoding: 'utf8' })
+  assert.match(usage.stdout, /wa media latest \[--type audio\|image\|video\|file\|sticker\] \[--from me\|incoming\] \[--since 2h\|7d\]/)
+  assert.match(usage.stdout, /wa groups list \[filtro\|lista\]/)
+  assert.match(usage.stdout, /wa recent \[limit\] \[--direct\|--groups\]/)
+  const commands = spawnSync(process.execPath, [cli, 'help', 'commands'], { encoding: 'utf8' })
+  assert.match(commands.stdout, /wa media latest .*— El adjunto más nuevo en cualquier chat/)
+  assert.match(commands.stdout, /wa groups list \[filtro\] .*— Todos los grupos conocidos con JID y última actividad/)
+  assert.match(commands.stdout, /wa recent \[limit\] .*directos y grupos/)
+  const media = spawnSync(process.execPath, [cli, 'help', 'media'], { encoding: 'utf8' })
+  assert.match(media.stdout, /wa media latest --type audio --from me/)
 })
 
 test('review help explains when to search, expand by local time, or use another command', () => {

@@ -47,8 +47,10 @@ export async function startStubBridge({ fixtures }) {
     }
     if (url.pathname === '/coverage') return json(200, fixtures.coverage)
     if (url.pathname === '/messages') {
+      // Like the bridge, a direct chat may answer with its other alias too.
       const jid = url.searchParams.get('jid')
-      return json(200, { jid, messages: (fixtures.messages || []).filter((message) => message.jid === jid) })
+      const accepted = new Set(fixtures.chatAliases?.[jid] || [jid])
+      return json(200, { jid, messages: (fixtures.messages || []).filter((message) => accepted.has(message.jid)) })
     }
     if (url.pathname === '/identities') return json(200, fixtures.identities)
     if (url.pathname === '/search') {
@@ -56,6 +58,7 @@ export async function startStubBridge({ fixtures }) {
     }
     if (url.pathname === '/events') return json(200, { events: fixtures.events || [] })
     if (url.pathname === '/groups') {
+      if (fixtures.groupsUnavailable) return json(503, { error: 'whatsapp_not_connected' })
       const jid = url.searchParams.get('jid')
       if (!jid) return json(200, fixtures.groups || { groups: [] })
       const group = (fixtures.groups?.groups || []).find((item) => item.jid === jid)

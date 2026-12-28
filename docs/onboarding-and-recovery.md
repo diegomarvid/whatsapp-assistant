@@ -185,7 +185,10 @@ wa help review                     # búsqueda temática + expansión horaria
 wa status
 wa aliases
 wa alias add contacto +598XXXXXXXX "Nombre del contacto"
-wa find "Nombre del contacto"
+wa find "Nombre del contacto"      # también grupos por título, con su JID
+wa recent 20                       # chats directos y grupos con actividad reciente
+wa groups list                     # todos los grupos conocidos: título, JID, última actividad
+wa media latest --type audio --from me   # “te mandé un audio” sin decir el chat
 wa latest contacto
 wa latest-incoming contacto
 wa history contacto 20

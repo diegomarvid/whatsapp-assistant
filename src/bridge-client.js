@@ -98,7 +98,10 @@ async function downloadEnvelope(pathname, jid, messageId, failureMessage) {
     method: 'POST',
     headers: { authorization: `Bearer ${token}` },
   })
-  if (!response.ok) throw new Error(`${failureMessage}: ${(await response.json()).message || response.status}`)
+  if (!response.ok) {
+    const failure = await response.json().catch(() => ({}))
+    throw new Error(`${failureMessage}: ${failure.message || failure.error || response.status}`)
+  }
   const envelope = await response.json()
   // A code-capable automation may be allowed to inspect media but must never
   // be given the bridge's real private data directory just to do so. Copy the

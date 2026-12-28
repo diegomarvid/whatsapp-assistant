@@ -8,6 +8,18 @@ function numberOrNull(value) {
   return Number.isFinite(number) && number > 0 ? number : null
 }
 
+// WhatsApp confirms when the offline notification queue of a connection has
+// been fully delivered. After that point, a chat with no new events is
+// genuinely unchanged, not merely unobserved.
+export function offlineQueueDrained(sync) {
+  const offlineQueueFlushedAt = numberOrNull(sync?.pendingNotificationsFlushedAt)
+  const connectedAt = numberOrNull(sync?.lastConnectedAt || sync?.connectedAt)
+  return Boolean(
+    offlineQueueFlushedAt && connectedAt
+    && offlineQueueFlushedAt >= connectedAt - CONNECTION_EVENT_ORDER_TOLERANCE_SECONDS,
+  )
+}
+
 export function coverageForChat({ chat, messages, connection, sync, retentionDays = DEFAULT_RETENTION_DAYS, linkHealth = null }) {
   const latestMessageAt = messages.reduce((latest, message) => Math.max(latest, Number(message.timestamp) || 0), 0) || null
   const remoteLatestAt = numberOrNull(chat?.remoteLastTimestamp)
@@ -20,20 +32,15 @@ export function coverageForChat({ chat, messages, connection, sync, retentionDay
   // below still rejects it when the returned messages do not reach that cursor.
   const observedAfterConnection = [lastObservedLiveAt, lastObservedHistoryAt]
     .some((observedAt) => observedAt && (!connectedAt || observedAt >= connectedAt))
-  // WhatsApp confirms when the offline notification queue of this connection
-  // has been fully delivered. After that point, a chat with no new events is
-  // genuinely unchanged, not merely unobserved; requiring per-chat activity
-  // would wrongly mark every quiet chat stale after each reconnect.
+  // Once the offline queue is drained, requiring per-chat activity would
+  // wrongly mark every quiet chat stale after each reconnect.
   const offlineQueueFlushedAt = numberOrNull(sync?.pendingNotificationsFlushedAt)
-  const offlineQueueDrained = Boolean(
-    offlineQueueFlushedAt && connectedAt
-    && offlineQueueFlushedAt >= connectedAt - CONNECTION_EVENT_ORDER_TOLERANCE_SECONDS,
-  )
+  const queueDrained = offlineQueueDrained(sync)
   const reasons = []
 
   if (connection !== 'open') reasons.push('bridge_not_connected')
   if (sync?.ingestionHealthy === false) reasons.push('ingestion_unhealthy')
-  if (!observedAfterConnection && !offlineQueueDrained) reasons.push('chat_not_observed_after_connection')
+  if (!observedAfterConnection && !queueDrained) reasons.push('chat_not_observed_after_connection')
   // Live events can arrive while WhatsApp still holds this chat's backlog in a
   // stalled offline queue (link-health.js): a live sighting proves nothing then.
   if (linkHealth?.reasons?.includes('offline_queue_not_flushed')) reasons.push('offline_queue_stalled')

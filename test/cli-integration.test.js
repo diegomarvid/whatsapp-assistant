@@ -12,9 +12,11 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const cli = path.join(root, 'bin', 'wa.js')
 
 const CONTACT_PHOTO = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46])
+// Media lookups look at a recent window; these synthetic chats live in it.
+const NOW = Math.floor(Date.now() / 1000)
 
 const fixtures = {
-  health: { connection: 'open', lastError: null },
+  health: { connection: 'open', lastError: null, connectedAt: NOW - 3600, pendingNotificationsFlushedAt: NOW - 3600 },
   coverage: { status: 'fresh', fresh: true, reasons: [] },
   resolve: {},
   identities: {
@@ -22,6 +24,9 @@ const fixtures = {
       { jid: '111@lid', name: 'Gisell', lastTimestamp: 1400, messageCount: 4 },
       { jid: '222@lid', name: 'Flor', lastTimestamp: 1000, messageCount: 1 },
       { jid: 'work@g.us', name: 'Equipo Maspeak', lastTimestamp: 1350, messageCount: 9 },
+      { jid: 'data@g.us', name: 'Data', lastTimestamp: NOW - 120, messageCount: 2 },
+      { jid: 'datateam@g.us', name: 'Data Team', lastTimestamp: NOW - 60, messageCount: 1 },
+      { jid: '333@lid', name: 'Rocío', lastTimestamp: NOW - 3600, messageCount: 2 },
     ],
     contacts: { '111@lid': { name: 'Gisell' } },
   },
@@ -30,12 +35,22 @@ const fixtures = {
     { jid: '111@lid', id: 'IN-2', fromMe: false, timestamp: 1300, text: 'último entrante', pushName: 'Gisell', type: 'conversation', source: 'live' },
     { jid: '111@lid', id: 'IN-1', fromMe: false, timestamp: 1100, text: 'hola presupuesto', pushName: 'Gisell', type: 'conversation', source: 'live' },
     { jid: '222@lid', id: 'FLOR-1', fromMe: false, timestamp: 1000, text: 'mensaje de flor', pushName: 'Flor', type: 'conversation', source: 'live' },
+    { jid: 'data@g.us', id: 'AUD-ME', fromMe: true, timestamp: NOW - 120, text: '', type: 'audioMessage', audioRef: 'aud-me.ogg', media: { seconds: 42, voiceNote: true }, source: 'live' },
+    { jid: 'data@g.us', id: 'TXT-ME', fromMe: true, timestamp: NOW - 180, text: 'nota', type: 'conversation', source: 'live' },
+    { jid: '333@lid', id: 'AUD-IN', fromMe: false, timestamp: NOW - 3600, text: '', pushName: 'Rocío', type: 'audioMessage', audioRef: null, source: 'live' },
+    { jid: '59899000333@s.whatsapp.net', id: 'IMG-PN', fromMe: false, timestamp: NOW - 7200, text: '', type: 'imageMessage', imageRef: 'img.jpg', source: 'history' },
   ],
+  // The phone JID is the older alias of 333@lid; the bridge answers both.
+  chatAliases: { '333@lid': ['333@lid', '59899000333@s.whatsapp.net'] },
   searchResults: [
     { jid: 'work@g.us', id: 'G-1', fromMe: false, timestamp: 1350, text: 'presupuesto del grupo', pushName: 'Tomi', type: 'conversation', source: 'live' },
   ],
   events: [],
-  groups: { groups: [{ jid: 'work@g.us', subject: 'Equipo Maspeak', desc: null, participantCount: 3 }] },
+  groups: { groups: [
+    { jid: 'work@g.us', subject: 'Equipo Maspeak', desc: null, participantCount: 3 },
+    { jid: 'data@g.us', subject: 'Data', desc: null, participantCount: 1 },
+    { jid: 'quiet@g.us', subject: 'Data Science', desc: null, participantCount: 12 },
+  ] },
   postResponses: {
     '/messages/send': { sent: true, id: 'NEW-ID' },
     '/messages/react': { reacted: true },
@@ -83,18 +98,180 @@ function lastWrite() {
   return bridge.writes[bridge.writes.length - 1]
 }
 
-test('recent lists direct chats by identity, excluding groups', async () => {
-  const result = await wa('recent', '5')
+test('recent lists people and groups together, and --direct or --groups narrows it', async () => {
+  const result = await wa('recent', '10')
   assert.equal(result.status, 0, result.stderr)
   assert.match(result.stdout, /Gisell \(/)
   assert.match(result.stdout, /Flor \(/)
-  assert.doesNotMatch(result.stdout, /Equipo Maspeak/)
+  assert.match(result.stdout, /— Data \(data@g\.us\) · grupo$/m)
+  assert.match(result.stdout, /— Equipo Maspeak \(work@g\.us\) · grupo$/m)
+  assert.ok(result.stdout.indexOf('Data (data@g.us)') < result.stdout.indexOf('Gisell ('), 'most recent first')
+
+  const direct = await wa('recent', '--direct')
+  assert.equal(direct.status, 0, direct.stderr)
+  assert.match(direct.stdout, /Gisell \(/)
+  assert.doesNotMatch(direct.stdout, /@g\.us/)
+
+  const groups = await wa('recent', '--groups', '5')
+  assert.equal(groups.status, 0, groups.stderr)
+  assert.match(groups.stdout, /Data \(data@g\.us\) · grupo/)
+  assert.doesNotMatch(groups.stdout, /Gisell/)
 })
 
 test('find matches a WhatsApp identity with evidence', async () => {
   const result = await wa('find', 'Gisell')
   assert.equal(result.status, 0, result.stderr)
   assert.match(result.stdout, /WhatsApp: Gisell \(111@lid\)/)
+})
+
+test('find also matches groups by title from the mirror, exact title first, labelled with their JID', async () => {
+  const before = bridge.reads.length
+  const result = await wa('find', 'data')
+  assert.equal(result.status, 0, result.stderr)
+  const lines = result.stdout.trim().split('\n')
+  assert.match(lines[0], /^grupo: Data \(data@g\.us\) — coincide con el título; 2 mensajes recientes; última actividad: /)
+  assert.match(lines[1], /^grupo: Data Team \(datateam@g\.us\) — coincide con el título; 1 mensajes recientes; última actividad: /, 'a partial title comes after the exact one even if more recent')
+  assert.doesNotMatch(result.stdout, /Data Science/, 'a group without mirrored activity is left to wa groups list')
+  assert.ok(!bridge.reads.slice(before).some((line) => line.startsWith('GET /groups')), 'find never asks WhatsApp for every group')
+
+  const alias = await wa('alias', 'add', 'datos', 'data@g.us', 'Data')
+  assert.equal(alias.status, 0, alias.stderr)
+  const byAlias = await wa('find', 'datos')
+  assert.match(byAlias.stdout, /^alias: datos → Data \(data@g\.us\) · grupo$/m)
+  await wa('alias', 'remove', 'datos')
+})
+
+test('groups list falls back to the mirror when WhatsApp cannot list groups, and says so', async () => {
+  fixtures.groupsUnavailable = true
+  try {
+    const result = await wa('groups', 'list', 'data')
+    assert.equal(result.status, 0, result.stderr)
+    assert.match(result.stdout, /^\(Sólo grupos con actividad en el mirror; WhatsApp no devolvió la lista actual: /m)
+    assert.match(result.stdout, / — Data \(data@g\.us\)$/m)
+    assert.doesNotMatch(result.stdout, /Data Science/)
+  } finally {
+    delete fixtures.groupsUnavailable
+  }
+})
+
+test('groups list without a filter lists every known group with JID and last activity; with text it filters by title', async () => {
+  const all = await wa('groups', 'list')
+  assert.equal(all.status, 0, all.stderr)
+  const lines = all.stdout.trim().split('\n')
+  assert.deepEqual(lines.map((line) => line.match(/\((\S+@g\.us)\)/)[1]), ['datateam@g.us', 'data@g.us', 'work@g.us', 'quiet@g.us'], 'most recent activity first')
+  assert.match(lines[1], / — Data \(data@g\.us\) · 1 participante$/)
+  assert.match(lines[0], / — Data Team \(datateam@g\.us\) · no figura en tus grupos actuales$/)
+  assert.match(lines[3], /^sin actividad en el mirror — Data Science \(quiet@g\.us\) · 12 participantes$/)
+
+  const limited = await wa('groups', 'list', '--limit', '1')
+  assert.match(limited.stdout, /… y 3 más\. Filtrá por título/)
+
+  const filtered = await wa('groups', 'list', 'data')
+  assert.equal(filtered.status, 0, filtered.stderr)
+  assert.deepEqual(filtered.stdout.trim().split('\n').map((line) => line.match(/\((\S+@g\.us)\)/)[1]), ['data@g.us', 'datateam@g.us', 'quiet@g.us'], 'exact title first')
+
+  const none = await wa('groups', 'list', 'inexistente')
+  assert.match(none.stdout, /No hay grupos con «inexistente» en el título ni una lista guardada/)
+})
+
+test('groups list keeps showing a saved private list by its name', async () => {
+  const file = path.join(bridge.stateRoot, 'data', 'group-lists.json')
+  await fs.writeFile(file, JSON.stringify({ lists: { trabajo: { terms: ['trabajo'], groups: [{ jid: 'work@g.us', subject: 'Equipo Maspeak', reason: 'confirmado' }] } } }))
+  try {
+    const result = await wa('groups', 'list', 'trabajo')
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout.trim(), 'conocido: Equipo Maspeak (work@g.us) — confirmado')
+  } finally {
+    await fs.rm(file, { force: true })
+  }
+})
+
+test('an incomplete or unknown subcommand prints its family usage and fails, not the global help', async () => {
+  for (const [args, family] of [[['groups'], 'groups'], [['groups', 'bogus'], 'groups'], [['media'], 'media'], [['schedule', 'nope'], 'schedule'], [['daemon'], 'daemon'], [['alias'], 'alias'], [['audios'], 'audios']]) {
+    const result = await wa(...args)
+    assert.notEqual(result.status, 0, args.join(' '))
+    assert.match(result.stderr, new RegExp(`uso de wa ${family}:\\n {2}wa ${family}`), args.join(' '))
+    assert.doesNotMatch(result.stderr + result.stdout, /Inicio en una instalación nueva/, args.join(' '))
+  }
+  const groups = await wa('groups')
+  assert.match(groups.stderr, /wa groups list \[filtro\|lista\]/)
+  assert.doesNotMatch(groups.stderr, /wa send /)
+  const unknown = await wa('nonexistent-command')
+  assert.notEqual(unknown.status, 0)
+  assert.match(unknown.stderr, /Comando desconocido: nonexistent-command\. Ver: wa help commands/)
+})
+
+test('media latest finds the newest own audio in any chat, with the exact command to download it', async () => {
+  const result = await wa('media', 'latest', '--type', 'audio', '--from', 'me')
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /^Búsqueda: audio · enviados por vos · chats directos y grupos · últimos 7 días/m)
+  assert.match(result.stdout, / — Data \(data@g\.us\) · grupo — Vos — audio · 0:42 · nota de voz — id AUD-ME \(disponible\)$/m)
+  assert.match(result.stdout, /^ {2}bajar: wa audio data@g\.us AUD-ME$/m)
+  assert.match(result.stdout, /^ {2}transcribir: wa transcribe data@g\.us AUD-ME$/m)
+  assert.match(result.stdout, /^Cobertura: fresh/m)
+  assert.ok(bridge.reads.some((line) => line.startsWith('GET /coverage?jid=data%40g.us')), 'the chat of the result is checked for coverage')
+
+  const incoming = await wa('media', 'latest', '--type', 'audio', '--incoming', '--json')
+  assert.equal(incoming.status, 0, incoming.stderr)
+  const report = JSON.parse(incoming.stdout)
+  assert.equal(report.schema, 'wa-media.v1')
+  assert.equal(report.count, 1)
+  assert.deepEqual(
+    { chat: report.media[0].chat, chatName: report.media[0].chatName, id: report.media[0].id, available: report.media[0].available, download: report.media[0].commands.download },
+    { chat: '333@lid', chatName: 'Rocío', id: 'AUD-IN', available: false, download: 'wa audio 333@lid AUD-IN' },
+  )
+  assert.equal(report.coverage.fresh, true)
+
+  const image = await wa('media', 'latest', '--type', 'image')
+  assert.match(image.stdout, /— Rocío \(59899000333@s\.whatsapp\.net\) — Rocío — imagen — id IMG-PN/)
+  assert.match(image.stdout, /bajar: wa image 59899000333@s\.whatsapp\.net IMG-PN/)
+
+  const none = await wa('media', 'latest', '--type', 'sticker', '--since', '2h')
+  assert.equal(none.status, 0, none.stderr)
+  assert.match(none.stdout, /últimas 2 h/)
+  assert.match(none.stdout, /Sin resultados en la ventana/)
+
+  const bad = await wa('media', 'latest', '--type', 'gif')
+  assert.notEqual(bad.status, 0)
+  assert.match(bad.stderr, /Unknown --type gif/)
+})
+
+test('media latest says when the bridge or the result chat is not fresh', async () => {
+  const health = fixtures.health
+  fixtures.health = { connection: 'close', lastError: 'offline' }
+  fixtures.coverage = { status: 'unknown', fresh: false, reasons: ['bridge_not_connected'] }
+  try {
+    const result = await wa('media', 'latest', '--type', 'audio', '--from', 'me')
+    assert.equal(result.status, 0, result.stderr)
+    assert.match(result.stdout, /^Atención: el bridge no está al día \(bridge_not_connected\); puede haber adjuntos más nuevos/m)
+    assert.match(result.stdout, /cobertura del chat: unknown \(bridge_not_connected\) → wa coverage data@g\.us/)
+    assert.doesNotMatch(result.stdout, /Cobertura: fresh/)
+    const json = JSON.parse((await wa('media', 'latest', '--type', 'audio', '--json')).stdout)
+    assert.equal(json.coverage.fresh, false)
+    assert.deepEqual(json.coverage.bridge.reasons, ['bridge_not_connected'])
+  } finally {
+    fixtures.health = health
+    fixtures.coverage = { status: 'fresh', fresh: true, reasons: [] }
+  }
+})
+
+test('attachment downloads use the chat the message is stored under, and still ask for an explicit older ID', async () => {
+  fixtures.postResponses['/images/download'] = { image: { path: '/tmp/wa-test-image.jpg' } }
+  fixtures.postResponses['/audio/download'] = { audio: { path: '/tmp/wa-test-audio.ogg' } }
+  try {
+    const image = await wa('image', '333@lid', 'IMG-PN')
+    assert.equal(image.status, 0, image.stderr)
+    assert.equal(image.stdout.trim(), '/tmp/wa-test-image.jpg')
+    assert.deepEqual(lastWrite(), { path: '/images/download', query: { jid: '59899000333@s.whatsapp.net', messageId: 'IMG-PN' }, body: null })
+
+    const older = await wa('audio', 'data@g.us', 'OLDER-AUDIO')
+    assert.equal(older.status, 0, older.stderr)
+    assert.equal(older.stdout.trim(), '/tmp/wa-test-audio.ogg')
+    assert.deepEqual(lastWrite().query, { jid: 'data@g.us', messageId: 'OLDER-AUDIO' })
+  } finally {
+    delete fixtures.postResponses['/images/download']
+    delete fixtures.postResponses['/audio/download']
+  }
 })
 
 test('latest returns the newest event and latest-incoming skips own messages', async () => {

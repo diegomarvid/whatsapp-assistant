@@ -2,6 +2,16 @@ export function isDirectChat(jid) {
   return Boolean(jid) && !jid.endsWith('@g.us') && !jid.endsWith('@broadcast')
 }
 
+// What kind of conversation a JID names: a group, a person (current LID or
+// phone JID), or neither. Status updates, broadcast lists and newsletters are
+// not chats a person reads or answers.
+export function chatKind(jid) {
+  if (typeof jid !== 'string') return null
+  if (jid.endsWith('@g.us')) return 'group'
+  if (jid.endsWith('@lid') || jid.endsWith('@s.whatsapp.net')) return 'direct'
+  return null
+}
+
 export function parseSince(value) {
   const match = String(value || '').match(/^(\d+)(h|d)$/)
   if (!match) throw new Error('Use --since <n>h or <n>d')
