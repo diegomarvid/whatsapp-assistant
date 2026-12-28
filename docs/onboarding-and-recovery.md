@@ -529,6 +529,37 @@ WhatsApp in the foreground with the screen unlocked and good connectivity
 until it resumes; the backlog then arrives in one burst. A local bridge also
 cannot receive while the computer sleeps — messages queue and land on wake.
 
+## The daemon cannot start its Node.js binary
+
+Known cause (2026-12-28, v0.15.0): the LaunchAgent named the versioned Homebrew
+path (`/opt/homebrew/Cellar/node/<version>/bin/node`), because Node reports
+that resolved path as `process.execPath`. A later `brew upgrade` replaced a
+library that binary links against (`dyld: Library not loaded: …libllhttp…`).
+The running bridge kept going from memory and only died at the next
+`wa daemon restart`; launchd then crash-looped it and `wa status` only said
+`fetch failed`.
+
+Since 0.15.1 `wa setup` / `wa daemon install` write the stable
+`<prefix>/opt/<formula>/bin/node` (and its directory in `PATH`) whenever it
+exists and belongs to the same formula, on macOS and Linuxbrew alike; other
+paths are written unchanged. `wa doctor` reports `daemon.node`: it runs the
+configured binary with `--version` and, if it is missing, not executable or
+fails to start, makes that the `nextStep` even while the link is healthy. A
+binary that still works from a versioned Cellar path only adds a `warnings`
+entry. `wa status` adds the same explanation to `fetch failed`, and warns on
+stderr when the configured binary is missing or versioned. The fix is
+`wa setup` (or `wa daemon install`): it rewrites the daemon file and restarts
+the bridge with the existing session, without a QR.
+
+`wa daemon restart` runs the same inspection first and never restarts into a
+crash loop. A working binary restarts exactly as before. A missing,
+non-executable or unstartable one is replaced: if the binary `wa setup` would
+write starts, the daemon file is rewritten with it and restarted, and the
+command says so. Otherwise it refuses with the doctor advice, exits non-zero
+and leaves the running bridge alone. `wa setup` / `wa daemon install` likewise
+refuse, before writing or stopping anything, when the binary they would write
+cannot start.
+
 ## Recovery checklist — before ever asking for a QR
 
 If the bridge log reports `(updates || []) is not iterable` while processing
